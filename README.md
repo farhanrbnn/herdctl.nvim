@@ -1,0 +1,1 @@
+# herdctl.nvim
