@@ -137,6 +137,16 @@ function M.agent(raw, index)
   if role == "" and (raw.is_manager == true or raw.manager == true) then
     role = "manager"
   end
+  local worker_role = as_string(raw.worker_role, "")
+  if worker_role == "" then
+    worker_role = as_string(raw.workerRole, "")
+  end
+  if worker_role == "" then
+    worker_role = as_string(labels["herdr.worker-role"], "")
+  end
+  if worker_role == "" then
+    worker_role = as_string(raw["herdr.worker-role"], "")
+  end
   local name = as_string(raw.name or raw.agent_name or raw.label or raw.agent_id or id, id)
   if role == "manager" and type(raw.title) == "string" and raw.title ~= "" then
     name = raw.title
@@ -156,10 +166,30 @@ function M.agent(raw, index)
       break
     end
   end
+  local agent_kind = ""
+  for _, candidate in ipairs({
+    raw.agent_kind,
+    raw.agent,
+    labels["herdr.agent"],
+    labels["agent"],
+  }) do
+    if type(candidate) == "string" and candidate ~= ""
+        and candidate ~= "agent" and candidate ~= "worker" and candidate ~= "manager" then
+      agent_kind = candidate
+      break
+    end
+  end
+  if agent_kind == "" and kind ~= "agent" and kind ~= "worker"
+      and kind ~= "manager" and kind ~= "session" and kind ~= "shell" then
+    agent_kind = kind
+  end
   local model_name = as_string(raw.model or raw.model_name or raw.model_id or raw.agent_model, "")
   local status_raw = status_of(raw)
-  local session_id = raw.session_id or raw.terminal_id or raw.session or raw.terminal
-    or raw.hc_terminal_id or raw.address
+  local session_id = raw.address
+  if type(session_id) ~= "string" or session_id == "" then
+    session_id = raw.session_id or raw.terminal_id or raw.session or raw.terminal
+      or raw.hc_terminal_id
+  end
   if type(session_id) == "table" then
     session_id = session_id.id or session_id.session_id
   end
@@ -170,8 +200,10 @@ function M.agent(raw, index)
     id = id,
     name = name,
     kind = kind,
+    agent_kind = agent_kind,
     model = model_name,
     role = role,
+    worker_role = worker_role,
     status = M.status_label(status_raw),
     status_raw = status_raw,
     session_id = session_id ~= nil and as_string(session_id, nil) or nil,
@@ -181,6 +213,44 @@ function M.agent(raw, index)
     labels = labels,
     is_manager = role == "manager" or raw.is_manager == true or raw.manager == true,
   }
+end
+
+function M.agent_role_label(agent)
+  if type(agent) ~= "table" then
+    return ""
+  end
+  local role = agent.worker_role
+  if type(role) ~= "string" or role == "" then
+    role = agent.role
+  end
+  if type(role) ~= "string" then
+    return ""
+  end
+  return role
+end
+
+function M.agent_meta_parts(agent)
+  local parts = { tostring(agent and agent.status or "unknown") }
+  if type(agent) ~= "table" then
+    return parts
+  end
+  local role = M.agent_role_label(agent)
+  if role ~= "" then
+    table.insert(parts, role)
+  end
+  local agent_kind = agent.agent_kind
+  if type(agent_kind) ~= "string" or agent_kind == "" then
+    agent_kind = agent.kind
+  end
+  if type(agent_kind) == "string" and agent_kind ~= ""
+      and agent_kind ~= "agent" and agent_kind ~= "worker"
+      and agent_kind ~= "manager" and agent_kind ~= "session" and agent_kind ~= "shell" then
+    table.insert(parts, agent_kind)
+  end
+  if type(agent.model) == "string" and agent.model ~= "" then
+    table.insert(parts, agent.model)
+  end
+  return parts
 end
 
 function M.detected_agent(raw, index)

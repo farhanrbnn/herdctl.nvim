@@ -115,15 +115,9 @@ function M.render(ws)
       local name_start = #marker
       mark(line_number, name_start, #clipped, focused and "Title" or "Identifier")
 
-      local parts = { tostring(agent.status or "unknown") }
-      if agent.kind and agent.kind ~= "" then
-        table.insert(parts, tostring(agent.kind))
-      end
-      if agent.model and agent.model ~= "" then
-        table.insert(parts, tostring(agent.model))
-      end
+      local parts = model.agent_meta_parts(agent)
       local meta_line, meta_clipped = add("  " .. table.concat(parts, " · "), row, nil, nil)
-      local status_text = tostring(agent.status or "unknown")
+      local status_text = tostring(parts[1] or "unknown")
       local status_start, status_end = meta_clipped:find(status_text, 1, true)
       if status_start then
         mark(meta_line, status_start - 1, status_end, status_group(status_text))

@@ -235,6 +235,18 @@ function Menu:_compute()
         end)
       end,
     },
+    {
+      label = "Copy worker workflow",
+      disabled = project == nil,
+      action = function(menu)
+        if not project then
+          return
+        end
+        menu:run_external(function()
+          workspace().copy_worker_workflow()
+        end)
+      end,
+    },
   }
   return string.format("Actions - %s on %s", project_name, machine_name), items
 end

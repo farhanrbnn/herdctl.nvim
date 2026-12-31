@@ -265,6 +265,97 @@ test("Actions root entries open dialogs, shell, status details, and help", funct
   h.assert_equals(api.nvim_get_current_win(), ws.explorer_win)
 end)
 
+test("Actions copies worker workflow explicitly for manual submission to existing managers", function()
+  local services, state, calls = fixtures.make()
+  local workflow = "Worker workflow line 1\nline 2: manual paste into an existing manager"
+  state.worker_workflow = workflow
+  local ws = h.open_workspace(services, "/tmp/herdr-demo")
+  local workspace = require("herdrctl.ui.workspace")
+  vim.fn.setreg("+", "sentinel-plus", "c")
+  vim.fn.setreg('"', "sentinel-quote", "c")
+
+  local menu = open_root(ws)
+  h.assert_contains(h.menu_text(ws), "Copy worker workflow")
+  press_j(9)
+  h.assert_equals(menu.items[menu.active].label, "Copy worker workflow")
+  h.feed("<CR>")
+  h.wait_for(1500, function()
+    local current = workspace.get_state()
+    return current ~= nil
+      and fixtures.count_calls(calls, "projects", "worker_workflow") == 1
+      and current.status.kind == "success"
+  end, "worker workflow copies")
+  h.assert_equals(ws.actions_menu, nil)
+  h.assert_equals(api.nvim_get_current_win(), ws.explorer_win, "focus restored after workflow copy")
+  local wf_calls = fixtures.calls_for(calls, "projects", "worker_workflow")
+  h.assert_equals(#wf_calls, 1)
+  h.assert_equals(wf_calls[1].input, { project_id = "p-demo" })
+  h.assert_equals(vim.fn.getreg('"'), workflow)
+  h.assert_true(vim.fn.getreg("+") == workflow or vim.fn.getreg("*") == workflow,
+    "workflow copied to clipboard")
+  h.assert_contains(workspace.get_state().status.message, "Worker workflow copied")
+  h.assert_contains(h.transient_text(workspace.get_state()), "Worker workflow copied")
+  h.assert_equals(fixtures.count_calls(calls, "projects", "launch_manager"), 0)
+  h.assert_equals(fixtures.count_calls(calls, "sessions", "create"), 0)
+  h.assert_equals(#workspace.get_state().terminals, 0,
+    "workflow copy must not open or paste into a terminal automatically")
+
+  vim.fn.setreg("+", "keep-plus", "c")
+  vim.fn.setreg('"', "keep-quote", "c")
+  state.errors["projects.worker_workflow"] = {
+    kind = "unsupported_client",
+    message = "This manager cannot accept workflow text automatically",
+  }
+  open_root(ws)
+  press_j(9)
+  h.feed("<CR>")
+  h.wait_for(1200, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.last_error ~= nil
+      and current.last_error.kind == "unsupported_client"
+  end, "workflow error shown")
+  h.assert_equals(vim.fn.getreg("+"), "keep-plus")
+  h.assert_equals(vim.fn.getreg('"'), "keep-quote")
+  h.assert_contains(h.transient_text(workspace.get_state()), "Error [unsupported_client]:")
+
+  state.errors["projects.worker_workflow"] = nil
+  workspace.select_project(nil)
+  h.wait_pending(60)
+  local calls_before = fixtures.count_calls(calls, "projects", "worker_workflow")
+  open_root(ws)
+  local workflow_item = nil
+  for _, item in ipairs(ws.actions_menu.items) do
+    if item.label == "Copy worker workflow" then
+      workflow_item = item
+    end
+  end
+  h.assert_true(workflow_item ~= nil)
+  h.assert_true(workflow_item.disabled == true, "workflow copy is disabled without a selected project")
+  h.feed("<Esc>")
+  wait_menu_closed(ws)
+  h.assert_equals(workspace.copy_worker_workflow(), false)
+  h.wait_for(600, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.last_error ~= nil and current.last_error.kind == "no_project"
+  end, "no-project workflow error")
+  h.assert_equals(fixtures.count_calls(calls, "projects", "worker_workflow"), calls_before)
+
+  workspace.select_project("p-demo")
+  h.wait_for(1200, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.selected_project_id == "p-demo" and not current.loading.workers
+  end, "demo selected again")
+  services.projects.worker_workflow = nil
+  h.assert_true(workspace.copy_worker_workflow())
+  h.wait_for(1000, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.last_error ~= nil
+      and current.last_error.kind == "backend_unavailable"
+  end, "missing worker_workflow service error")
+  h.assert_contains(workspace.get_state().last_error.message, "worker_workflow")
+  h.assert_contains(workspace.get_state().last_error.message, "does not implement")
+end)
+
 test("Switch project and Switch machine submenus scope entries and select", function()
   local services, state = fixtures.make()
   local ws = h.open_workspace(services, "/tmp/herdr-demo")

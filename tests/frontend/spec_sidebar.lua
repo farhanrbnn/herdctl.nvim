@@ -93,10 +93,11 @@ test("sidebar only renders selected project agents and highlights the focused ro
   ws = workspace.get_state()
   local lines = ws.explorer_lines
   h.assert_equals(lines[4], "▸ demo manager")
-  h.assert_equals(lines[5], "  working · codex · gpt-5")
+  h.assert_equals(lines[5], "  working · manager · codex · gpt-5")
   h.assert_equals(lines[6], "  worker-1")
+  h.assert_equals(lines[7], "  working · backend · codex · gpt-5")
   h.assert_equals(lines[8], "  worker-2")
-  h.assert_equals(lines[9], "  needs approval · opencode · deepseek")
+  h.assert_true(lines[9]:find("  needs approval · frontend · opencode", 1, true) ~= nil)
   local focused_groups = marks_for_line(ws.explorer_buf, 4)
   h.assert_true(focused_groups["Visual"], "focused row must use Visual line highlight")
   h.assert_true(focused_groups["Special"], "focused row marker must use Special")
@@ -110,6 +111,229 @@ test("sidebar only renders selected project agents and highlights the focused ro
   local unfocused_groups = marks_for_line(ws.explorer_buf, 6)
   h.assert_false(unfocused_groups["Visual"])
   h.assert_true(unfocused_groups["Identifier"], "unfocused agent name uses Identifier")
+end)
+
+test("project rows show role, agent, model, and status with missing metadata and refresh", function()
+  local services, state = fixtures.make()
+  state.workers[1].worker_role = "backend"
+  state.workers[1].labels["herdr.worker-role"] = "backend"
+  table.insert(state.workers, {
+    id = "t-sparse",
+    address = "t-sparse",
+    name = "sparse",
+    title = "sparse",
+    kind = "worker",
+    role = "worker",
+    project_id = "p-demo",
+    machine_id = "local",
+  })
+  table.insert(state.workers, {
+    id = "t-norole",
+    address = "t-norole",
+    name = "norole",
+    title = "norole",
+    status = "idle",
+    project_id = "p-demo",
+    machine_id = "local",
+  })
+  local ws = h.open_workspace(services, "/tmp/herdr-demo")
+  local workspace = require("herdrctl.ui.workspace")
+  local text = h.explorer_text(ws)
+  h.assert_contains(text, "  worker-1\n  working · backend · codex · gpt-5")
+  h.assert_contains(text, "  worker-2\n  needs approval · frontend · opencode")
+  h.assert_contains(text, "  sparse\n  unknown · worker")
+  h.assert_contains(text, "  norole\n  idle")
+  h.assert_equals(text:find("worker · worker", 1, true), nil)
+  h.assert_equals(text:find("nil", 1, true), nil)
+  h.assert_equals(#ws.agents, 5)
+  local sparse_line = h.find_explorer_line(ws, "sparse")
+  h.assert_true(sparse_line ~= nil)
+  h.assert_true(ws.explorer_rows[sparse_line].type == "agent")
+  h.assert_true(ws.explorer_rows[sparse_line + 1].type == "agent")
+
+  state.workers[1].worker_role = "frontend"
+  state.workers[1].labels["herdr.worker-role"] = "frontend"
+  state.workers[1].status = "idle"
+  state.workers[1].model = "gpt-5.2"
+  state.workers[2].status = "done"
+  h.focus_explorer()
+  h.feed("r")
+  h.wait_for(2000, function()
+    local current = workspace.get_state()
+    return current ~= nil and not current.loading.machines
+      and not current.loading.projects and not current.loading.workers
+      and not current.loading.sessions
+  end, "refresh reloads worker roles and statuses")
+  ws = workspace.get_state()
+  text = h.explorer_text(ws)
+  h.assert_contains(text, "  worker-1\n  idle · frontend · codex · gpt-5.2")
+  h.assert_contains(text, "  worker-2\n  complete · frontend · opencode")
+
+  workspace.select_project("p-other")
+  h.wait_for(1500, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.selected_project_id == "p-other"
+      and not current.loading.workers
+  end, "other project loads")
+  ws = workspace.get_state()
+  text = h.explorer_text(ws)
+  h.assert_contains(text, "  worker-3\n  complete · qa · agy · gemini")
+  h.assert_equals(text:find("worker-1", 1, true), nil)
+  h.assert_equals(text:find("worker-2", 1, true), nil)
+  h.assert_equals(text:find("sparse", 1, true), nil)
+  for _, forbidden in ipairs({ "Copy worker workflow", "Manager setup", "Add machine", "Register project", "Actions" }) do
+    h.assert_equals(text:find(forbidden, 1, true), nil,
+      "sidebar must not contain setup action " .. forbidden)
+  end
+end)
+
+test("worker attachments use addresses, distinct tabs, reopen focus, detach only, and persist", function()
+  local services, state, calls = fixtures.make()
+  state.workers[1].id = "w-backend-1"
+  state.workers[1].address = "t-worker-1"
+  state.workers[1].worker_role = "backend"
+  state.workers[2].id = "w-frontend-2"
+  state.workers[2].address = "t-worker-2"
+  state.workers[2].worker_role = "frontend"
+  table.insert(state.sessions, {
+    id = "t-worker-2",
+    address = "t-worker-2",
+    name = "worker-2",
+    title = "worker-2",
+    kind = "worker",
+    role = "worker",
+    worker_role = "frontend",
+    agent_kind = "opencode",
+    agent = "opencode",
+    model = "deepseek",
+    status = "blocked",
+    project_id = "p-demo",
+    machine_id = "local",
+    persistent = true,
+    labels = {
+      ["herdr.project"] = "p-demo",
+      ["herdr.role"] = "worker",
+      ["herdr.worker-role"] = "frontend",
+      ["herdr.agent"] = "opencode",
+      ["herdr.model"] = "deepseek",
+    },
+  })
+  local ws = h.open_workspace(services, "/tmp/herdr-demo")
+  local workspace = require("herdrctl.ui.workspace")
+
+  local meta_line = h.move_explorer_cursor(ws, "working · backend · codex · gpt-5")
+  h.assert_true(meta_line ~= nil and ws.explorer_rows[meta_line].type == "agent")
+  h.feed("<CR>")
+  h.wait_for(2000, function()
+    local current = workspace.get_state()
+    return current ~= nil and #current.terminals == 1
+  end, "backend worker attaches by address")
+  ws = workspace.get_state()
+  local backend_tab = ws.terminals[1]
+  h.assert_equals(backend_tab.session_id, "t-worker-1")
+  h.assert_equals(backend_tab.title, "worker-1")
+  local attach_calls = fixtures.calls_for(calls, "sessions", "attach_info")
+  h.assert_equals(#attach_calls, 1)
+  h.assert_equals(attach_calls[1].input.id, "t-worker-1",
+    "attach must use worker address rather than internal worker id")
+  h.assert_equals(attach_calls[1].input.machine_id, "local")
+  h.assert_contains(h.explorer_text(ws), "▸ worker-1")
+
+  h.activate_explorer_line(ws, "worker-2")
+  h.wait_for(2000, function()
+    local current = workspace.get_state()
+    return current ~= nil and #current.terminals == 2
+  end, "frontend worker opens a distinct tab")
+  ws = workspace.get_state()
+  h.assert_equals(#ws.terminals, 2)
+  local frontend_tab = ws.terminals[2]
+  h.assert_equals(frontend_tab.session_id, "t-worker-2")
+  h.assert_equals(frontend_tab.title, "worker-2")
+  h.assert_true(backend_tab.buf ~= frontend_tab.buf)
+  h.assert_true(api.nvim_buf_is_valid(backend_tab.buf))
+  h.assert_equals(ws.active_terminal_id, frontend_tab.id)
+  h.assert_contains(ws.tabbar_line, "[1]")
+  h.assert_contains(ws.tabbar_line, "[2]")
+  attach_calls = fixtures.calls_for(calls, "sessions", "attach_info")
+  h.assert_equals(#attach_calls, 2)
+  h.assert_equals(attach_calls[2].input.id, "t-worker-2")
+
+  h.activate_explorer_line(ws, "worker-1")
+  h.wait_pending(80)
+  ws = workspace.get_state()
+  h.assert_equals(#ws.terminals, 2, "reopening a worker focuses the existing tab")
+  h.assert_equals(ws.active_terminal_id, backend_tab.id)
+  h.assert_equals(api.nvim_get_current_win(), ws.area_win)
+  h.assert_equals(fixtures.count_calls(calls, "sessions", "attach_info"), 2)
+  h.assert_contains(h.explorer_text(ws), "▸ worker-1")
+
+  h.focus_explorer()
+  h.feed("x")
+  h.wait_for(1000, function()
+    return #workspace.get_state().terminals == 1
+  end, "backend attachment closes")
+  ws = workspace.get_state()
+  h.assert_equals(ws.terminals[1].session_id, "t-worker-2")
+  h.assert_equals(ws.active_terminal_id, frontend_tab.id)
+  h.assert_false(api.nvim_buf_is_valid(backend_tab.buf))
+  local detach_calls = fixtures.calls_for(calls, "sessions", "detach")
+  h.assert_equals(#detach_calls, 1)
+  h.assert_equals(detach_calls[1].input.id, "t-worker-1")
+  h.assert_equals(fixtures.count_calls(calls, "sessions", "close"), 0)
+  local persisted_backend = false
+  for _, session in ipairs(state.sessions) do
+    if session.id == "t-worker-1" or session.address == "t-worker-1" then
+      persisted_backend = true
+    end
+  end
+  h.assert_true(persisted_backend, "closing a tab detaches without deleting the worker session")
+
+  workspace.select_project("p-other")
+  h.wait_for(1500, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.selected_project_id == "p-other"
+      and not current.loading.workers
+  end, "project switches with attachment alive")
+  ws = workspace.get_state()
+  h.assert_contains(h.explorer_text(ws), "worker-3")
+  h.assert_equals(h.explorer_text(ws):find("worker-1", 1, true), nil)
+  h.assert_true(api.nvim_buf_is_valid(frontend_tab.buf), "attachment survives project switch")
+  h.assert_equals(#ws.terminals, 1)
+  h.assert_contains(ws.tabbar_line, "@demo")
+
+  workspace.select_project("p-demo")
+  h.wait_for(1500, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.selected_project_id == "p-demo"
+      and not current.loading.workers
+  end, "project switches back")
+  ws = workspace.get_state()
+  h.activate_explorer_line(ws, "worker-1")
+  h.wait_for(2000, function()
+    local current = workspace.get_state()
+    return current ~= nil and #current.terminals == 2
+  end, "worker reattaches after tab close")
+  ws = workspace.get_state()
+  h.assert_equals(ws.terminals[2].session_id, "t-worker-1")
+  h.assert_equals(ws.active_terminal_id, ws.terminals[2].id)
+
+  local session_count = #state.sessions
+  vim.cmd("HerdrClose")
+  h.assert_false(workspace.is_open())
+  h.assert_equals(fixtures.count_calls(calls, "sessions", "close"), 0)
+  h.assert_equals(#state.sessions, session_count)
+  local detach_count = fixtures.count_calls(calls, "sessions", "detach")
+  h.assert_true(detach_count >= 3, "workspace close detaches remaining attachments")
+  vim.cmd("Herdr /tmp/herdr-demo")
+  h.wait_for(1500, function()
+    return workspace.get_state() ~= nil
+  end, "workspace reopens")
+  ws = workspace.get_state()
+  h.wait_loaded(ws)
+  h.assert_equals(#ws.terminals, 0)
+  h.assert_contains(h.explorer_text(ws), "worker-1\n  working · backend · codex · gpt-5")
+  h.assert_contains(h.explorer_text(ws), "worker-2\n  needs approval · frontend · opencode")
+  h.assert_equals(fixtures.count_calls(calls, "sessions", "close"), 0)
 end)
 
 test("sidebar trusts projects.workers manager and discard conflicting project records", function()
@@ -234,11 +458,11 @@ test("sidebar trusts projects.workers manager and discard conflicting project re
     "Local",
     "",
     "  authoritative manager",
-    "  working · codex · auth-model",
+    "  working · manager · codex · auth-model",
     "  worker-1",
-    "  working · codex · gpt-5",
+    "  working · backend · codex · gpt-5",
     "  scoped worker",
-    "  idle · agy · gemini",
+    "  idle · worker · agy · gemini",
   }, "\n")
   local sidebar = h.explorer_text(ws)
   h.assert_equals(sidebar, expected)
@@ -262,9 +486,9 @@ test("sidebar trusts projects.workers manager and discard conflicting project re
     "Local",
     "",
     "  other manager",
-    "  working · opencode · other-model",
+    "  working · manager · opencode · other-~",
     "  worker-3",
-    "  complete · agy · gemini",
+    "  complete · qa · agy · gemini",
   }, "\n")
   sidebar = h.explorer_text(ws)
   h.assert_equals(sidebar, expected)
@@ -377,9 +601,9 @@ test("delayed workers responses are ignored after project switches and clearing 
     "Local",
     "",
     "  fresh manager",
-    "  working · codex · fresh-model",
+    "  working · manager · codex · fresh-mod~",
     "  fresh worker",
-    "  idle · opencode · fresh-other",
+    "  idle · worker · opencode · fresh-other",
   }, "\n")
   h.assert_equals(h.explorer_text(ws), expected)
   for _, forbidden in ipairs({ "demo manager", "worker-1", "worker-2", "stale other" }) do

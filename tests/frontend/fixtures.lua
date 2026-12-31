@@ -79,6 +79,7 @@ function M.make(opts)
       title = "worker-1",
       kind = "worker",
       role = "worker",
+      worker_role = "backend",
       agent_kind = "codex",
       agent = "codex",
       model = "gpt-5",
@@ -88,6 +89,7 @@ function M.make(opts)
       labels = {
         ["herdr.project"] = "p-demo",
         ["herdr.role"] = "worker",
+        ["herdr.worker-role"] = "backend",
         ["herdr.agent"] = "codex",
         ["herdr.model"] = "gpt-5",
       },
@@ -108,6 +110,7 @@ function M.make(opts)
       labels = {
         ["herdr.project"] = "p-demo",
         ["herdr.role"] = "worker",
+        ["herdr.worker-role"] = "frontend",
         ["herdr.agent"] = "opencode",
         ["herdr.model"] = "deepseek",
       },
@@ -119,6 +122,7 @@ function M.make(opts)
       title = "worker-3",
       kind = "worker",
       role = "worker",
+      worker_role = "qa",
       agent_kind = "agy",
       agent = "agy",
       model = "gemini",
@@ -128,6 +132,7 @@ function M.make(opts)
       labels = {
         ["herdr.project"] = "p-other",
         ["herdr.role"] = "worker",
+        ["herdr.worker-role"] = "qa",
         ["herdr.agent"] = "agy",
         ["herdr.model"] = "gemini",
       },
@@ -164,6 +169,7 @@ function M.make(opts)
       title = "worker-1",
       kind = "worker",
       role = "worker",
+      worker_role = "backend",
       agent_kind = "codex",
       agent = "codex",
       model = "gpt-5",
@@ -174,6 +180,7 @@ function M.make(opts)
       labels = {
         ["herdr.project"] = "p-demo",
         ["herdr.role"] = "worker",
+        ["herdr.worker-role"] = "backend",
         ["herdr.agent"] = "codex",
       },
     },
@@ -211,6 +218,14 @@ function M.make(opts)
       models = { "deepseek-v4.1-flash" },
     },
   })
+
+  state.worker_workflow = opts.worker_workflow or table.concat({
+    "Worker workflow for delegated terminals (manual copy).",
+    "1. Only delegate when the user authorizes worker terminals.",
+    "2. Launch Backend, Frontend and QA in separate interactive Herdr terminals.",
+    "3. Verify each live terminal address before assigning work.",
+    "4. Report completion via hc send; never use nested delegation or polling.",
+  }, "\n")
 
   state.models = deep(opts.models or {
     codex = {
@@ -449,6 +464,32 @@ function M.make(opts)
         end
       end
       respond(cb, nil, { workers = workers })
+    end,
+    worker_workflow = function(input, cb)
+      record("projects", "worker_workflow", input)
+      if maybe_error("projects", "worker_workflow", cb) then
+        return
+      end
+      local found = false
+      for _, project in ipairs(state.projects) do
+        if project.id == input.project_id then
+          found = true
+          break
+        end
+      end
+      if not found then
+        respond(cb, {
+          kind = "not_found",
+          message = "Project not found: " .. tostring(input.project_id),
+          field = "project_id",
+        }, nil)
+        return
+      end
+      if type(state.worker_workflow) == "table" then
+        respond(cb, nil, state.worker_workflow)
+        return
+      end
+      respond(cb, nil, { text = tostring(state.worker_workflow or "") })
     end,
   }
 
