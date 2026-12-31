@@ -1,0 +1,706 @@
+local t = require("tests.backend.support")
+
+local function make_bin(fake, names)
+  local dir = fake.base .. "/bin"
+  vim.fn.mkdir(dir, "p")
+  for _, name in ipairs(names or {}) do
+    local path = dir .. "/" .. name
+    t.write_file(path, "#!/bin/sh\nexit 0\n")
+    vim.uv.fs_chmod(path, 493)
+  end
+  return dir
+end
+
+local function setup(fixtures, opts)
+  opts = opts or {}
+  local fake = t.new_fake(t.fixtures(fixtures or {}))
+  local bin = make_bin(fake, opts.bin or { "codex", "opencode" })
+  t.configure(fake, { agents = { path = bin } })
+  return fake, bin, require("herdrctl.services.projects")
+end
+
+local function make_project_dir(fake, name)
+  local dir = fake.base .. "/" .. name
+  vim.fn.mkdir(dir, "p")
+  return dir
+end
+
+local function add_project(projects, name, path, machine_id)
+  local err, project = t.call(projects.add, {
+    name = name,
+    path = path,
+    machine_id = machine_id or "local",
+  })
+  t.assert_nil(err, "add project " .. name)
+  return project
+end
+
+local function has_call(fake, first, second)
+  for _, call in ipairs(fake:calls()) do
+    if call[1] == first and (second == nil or call[2] == second) then
+      return true
+    end
+  end
+  return false
+end
+
+local function count_calls(fake, first, second)
+  local count = 0
+  for _, call in ipairs(fake:calls()) do
+    if call[1] == first and (second == nil or call[2] == second) then
+      count = count + 1
+    end
+  end
+  return count
+end
+
+local function arg_index(call, value)
+  for i, arg in ipairs(call) do
+    if arg == value then
+      return i
+    end
+  end
+  return nil
+end
+
+local function has_arg_pairs(call, pairs)
+  for _, pair in ipairs(pairs) do
+    local found = false
+    for i = 1, #call - 1 do
+      if call[i] == pair[1] and call[i + 1] == pair[2] then
+        found = true
+        break
+      end
+    end
+    if not found then
+      return false, pair[1] .. " " .. pair[2]
+    end
+  end
+  return true
+end
+
+t.test("projects.add validates, normalizes and persists local projects", function()
+  local fake, _, projects = setup()
+  local alpha = make_project_dir(fake, "alpha")
+  local beta = make_project_dir(fake, "beta")
+  local err, project = t.call(projects.add, {
+    name = "  Alpha  ",
+    path = alpha .. "/",
+    machine_id = "local",
+  }, { expect_async = true })
+  t.assert_nil(err)
+  t.assert_eq(project.name, "Alpha")
+  t.assert_eq(project.path, alpha)
+  t.assert_eq(project.machine_id, "local")
+  t.assert_true(type(project.id) == "string" and project.id:match("^project%-") ~= nil)
+  t.assert_true(type(project.created_at) == "string" and project.created_at:match("^%d%d%d%d%-") ~= nil)
+
+  local raw = t.read_file(fake.data_dir .. "/projects.json")
+  t.assert_true(type(raw) == "string" and raw ~= "")
+  local stored = vim.json.decode(raw)
+  t.assert_eq(stored.projects[1].id, project.id)
+
+  -- Path with dot segments normalizes to the same canonical directory.
+  local err2, project2 = t.call(projects.add, {
+    name = "Beta",
+    path = fake.base .. "/alpha/../beta",
+    machine_id = "local",
+  })
+  t.assert_nil(err2)
+  t.assert_eq(project2.path, beta)
+
+  -- Reload from disk in a fresh service configuration.
+  t.configure(fake, { agents = { path = fake.base .. "/bin" } })
+  projects = require("herdrctl.services.projects")
+  local err3, result = t.call(projects.list, {})
+  t.assert_nil(err3)
+  t.assert_eq(#result.projects, 2)
+  t.assert_eq(result.projects[1].name, "Alpha")
+  t.assert_eq(result.projects[2].name, "Beta")
+
+  local err4, filtered = t.call(projects.list, { machine_id = "local" })
+  t.assert_nil(err4)
+  t.assert_eq(#filtered.projects, 2)
+  local err5, remote_only = t.call(projects.list, { machine_id = "prod" })
+  t.assert_nil(err5)
+  t.assert_eq(#remote_only.projects, 0)
+end)
+
+t.test("projects.add normalizes relative local paths", function()
+  local fake, _, projects = setup()
+  local rel_dir = make_project_dir(fake, "relative-project")
+  local old_cwd = vim.fn.getcwd()
+  vim.fn.chdir(fake.base)
+  local ok, add_err, added = pcall(t.call, projects.add, {
+    name = "Relative",
+    path = "relative-project",
+    machine_id = "local",
+  })
+  vim.fn.chdir(old_cwd)
+  t.assert_true(ok, tostring(add_err))
+  t.assert_nil(add_err)
+  t.assert_eq(added.path, vim.uv.fs_realpath(rel_dir))
+end)
+
+t.test("projects.add rejects duplicate names and canonical paths", function()
+  local fake, _, projects = setup()
+  local alpha = make_project_dir(fake, "alpha")
+  local beta = make_project_dir(fake, "beta")
+  add_project(projects, "Alpha", alpha)
+
+  local err, result = t.call(projects.add, { name = "Alpha2", path = alpha, machine_id = "local" })
+  t.assert_true(result == nil)
+  t.assert_error(err, "duplicate_path", "already exists at path")
+  t.assert_eq(err.field, "path")
+
+  local err2, result2 = t.call(projects.add, { name = "alpha", path = beta, machine_id = "local" })
+  t.assert_true(result2 == nil)
+  t.assert_error(err2, "duplicate_name", "already exists")
+  t.assert_eq(err2.field, "name")
+
+  -- Duplicate check also catches a trailing slash and dot-dot normalization.
+  local err3, result3 = t.call(projects.add, {
+    name = "Alpha3",
+    path = fake.base .. "/alpha/../alpha/",
+    machine_id = "local",
+  })
+  t.assert_true(result3 == nil)
+  t.assert_error(err3, "duplicate_path", "already exists at path")
+end)
+
+t.test("projects.add rejects a symlinked duplicate path and stores canonical paths", function()
+  local fake, _, projects = setup()
+  local alpha = make_project_dir(fake, "alpha")
+  local link = fake.base .. "/alpha-link"
+  local ok, symlink_err = vim.uv.fs_symlink(alpha, link)
+  t.assert_true(ok ~= nil, "symlink creation failed: " .. tostring(symlink_err))
+  local project = add_project(projects, "Alpha", alpha)
+  t.assert_eq(project.path, alpha)
+  local err, result = t.call(projects.add, {
+    name = "Linked",
+    path = link,
+    machine_id = "local",
+  })
+  t.assert_true(result == nil)
+  t.assert_error(err, "duplicate_path", "already exists at path")
+  t.assert_eq(err.field, "path")
+end)
+
+t.test("projects.add validates project name, path existence and directory type", function()
+  local fake, _, projects = setup()
+  local alpha = make_project_dir(fake, "alpha")
+  local file_path = fake.base .. "/not-a-dir"
+  t.write_file(file_path, "file")
+
+  local e1, r1 = t.call(projects.add, { name = "", path = alpha, machine_id = "local" })
+  t.assert_true(r1 == nil)
+  t.assert_error(e1, "invalid_input", "name")
+
+  local e2, r2 = t.call(projects.add, { name = "Alpha", path = "", machine_id = "local" })
+  t.assert_true(r2 == nil)
+  t.assert_error(e2, "invalid_input", "path")
+
+  local e3, r3 = t.call(projects.add, { name = "Ghost", path = fake.base .. "/missing", machine_id = "local" })
+  t.assert_true(r3 == nil)
+  t.assert_error(e3, "invalid_path", "does not exist")
+
+  local e4, r4 = t.call(projects.add, { name = "File", path = file_path, machine_id = "local" })
+  t.assert_true(r4 == nil)
+  t.assert_error(e4, "invalid_path", "not a directory")
+end)
+
+t.test("projects.add validates remote paths with hc exec and persists them", function()
+  local fake, _, projects = setup({
+    exec = {
+      code = 0,
+      stdout = t.b64(""),
+      stderr = t.b64(""),
+      ms = 12,
+      signal = vim.NIL,
+      timed_out = false,
+      truncated = false,
+    },
+  })
+  local err, project = t.call(projects.add, {
+    name = "Remote App",
+    path = "/srv/app/../app",
+    machine_id = "prod",
+  })
+  t.assert_nil(err)
+  t.assert_eq(project.machine_id, "prod")
+  t.assert_eq(project.path, "/srv/app")
+
+  local calls = fake:calls()
+  t.assert_eq(#calls, 1)
+  local call = calls[1]
+  t.assert_eq(call[1], "exec")
+  local on_idx = arg_index(call, "--on")
+  t.assert_true(on_idx ~= nil)
+  t.assert_eq(call[on_idx + 1], "prod")
+  t.assert_eq(call[#call], "/srv/app")
+
+  local err2, local_list = t.call(projects.list, { machine_id = "local" })
+  t.assert_nil(err2)
+  t.assert_eq(#local_list.projects, 0)
+  local err3, remote_list = t.call(projects.list, { machine_id = "prod" })
+  t.assert_nil(err3)
+  t.assert_eq(#remote_list.projects, 1)
+  t.assert_eq(remote_list.projects[1].name, "Remote App")
+
+  -- Duplicate detection uses the same machine id.
+  local err4, dup = t.call(projects.add, { name = "Other", path = "/srv/app", machine_id = "prod" })
+  t.assert_true(dup == nil)
+  t.assert_error(err4, "duplicate_path", "already exists")
+end)
+
+t.test("projects.add rejects relative remote paths before calling hc", function()
+  local fake, _, projects = setup()
+  local err, result = t.call(projects.add, {
+    name = "Bad",
+    path = "srv/app",
+    machine_id = "prod",
+  })
+  t.assert_true(result == nil)
+  t.assert_error(err, "invalid_path", "absolute")
+  t.assert_eq(#fake:calls(), 0)
+end)
+
+t.test("projects.add surfaces remote path and machine errors", function()
+  local fake, _, projects = setup({
+    exec = {
+      code = 1,
+      stdout = t.b64(""),
+      stderr = t.b64("missing"),
+      ms = 12,
+      signal = vim.NIL,
+      timed_out = false,
+      truncated = false,
+    },
+  })
+  local err, result = t.call(projects.add, {
+    name = "Missing Remote",
+    path = "/srv/missing",
+    machine_id = "prod",
+  })
+  t.assert_true(result == nil)
+  t.assert_error(err, "invalid_path", "does not exist")
+  t.assert_eq(err.machine_id, "prod")
+  t.assert_contains(err.message, "missing")
+
+  fake:fixture("exec", {
+    err = { error = { kind = "machine_unknown", message = "no such machine" } },
+    code = 1,
+  })
+  local err2, result2 = t.call(projects.add, {
+    name = "Unknown Machine",
+    path = "/srv/app",
+    machine_id = "ghost",
+  })
+  t.assert_true(result2 == nil)
+  t.assert_error(err2, "machine_unknown", "no such machine")
+end)
+
+t.test("projects.launch_manager launches once with labels and model", function()
+  local fake, _, projects = setup({
+    ls_manager = { hidden_finished = 0, machines = {}, terminals = {} },
+    run = {
+      address = "t42",
+      name = "herdr-mgr-project",
+      cwd = "/tmp/project",
+      state = "live",
+      status = "idle",
+      turn = 0,
+    },
+  })
+  local alpha = make_project_dir(fake, "alpha")
+  local project = add_project(projects, "Alpha", alpha)
+  fake:clear_log()
+
+  local err, result = t.call(projects.launch_manager, {
+    project_id = project.id,
+    agent_kind = "codex",
+    model = "gpt-test",
+  }, { expect_async = true })
+  t.assert_nil(err)
+  t.assert_eq(result.launched, true)
+  t.assert_eq(result.reconnected, false)
+  local manager = result.manager
+  t.assert_eq(manager.address, "t42")
+  t.assert_eq(manager.id, "t42")
+  t.assert_eq(manager.role, "manager")
+  t.assert_eq(manager.kind, "codex")
+  t.assert_eq(manager.agent, "codex")
+  t.assert_eq(manager.project_id, project.id)
+  t.assert_eq(manager.agent_kind, "codex")
+  t.assert_eq(manager.model, "gpt-test")
+  t.assert_eq(manager.name, "Alpha manager")
+  t.assert_eq(manager.title, "Alpha manager")
+  t.assert_eq(manager.machine_id, "local")
+  t.assert_eq(manager.persistent, true)
+  t.assert_eq(manager.labels["herdr.project"], project.id)
+  t.assert_eq(manager.labels["herdr.role"], "manager")
+
+  t.assert_eq(count_calls(fake, "ls"), 1)
+  t.assert_eq(count_calls(fake, "run"), 1)
+  local run_call
+  for _, call in ipairs(fake:calls()) do
+    if call[1] == "run" then
+      run_call = call
+    end
+  end
+  t.assert_true(run_call ~= nil)
+  t.assert_true(arg_index(run_call, "--bg") ~= nil)
+  t.assert_true(arg_index(run_call, "--json") ~= nil)
+  t.assert_true(arg_index(run_call, "--no-parent") ~= nil)
+  t.assert_true(arg_index(run_call, "--outlive-parent") ~= nil)
+  t.assert_true(arg_index(run_call, "--on") == nil, "local manager should not use --on")
+  local ok_pairs, missing_pair = has_arg_pairs(run_call, {
+    { "--cwd", alpha },
+    { "--label", "herdr.project=" .. project.id },
+    { "--label", "herdr.role=manager" },
+    { "--label", "herdr.kind=manager" },
+    { "--label", "herdr.agent=codex" },
+    { "--label", "herdr.model=gpt-test" },
+  })
+  t.assert_true(ok_pairs, "run args missing " .. tostring(missing_pair))
+  local dash_idx = arg_index(run_call, "--")
+  t.assert_true(dash_idx ~= nil)
+  t.assert_eq(run_call[dash_idx + 1], "codex")
+  t.assert_eq(run_call[dash_idx + 2], "--no-daemon")
+  t.assert_eq(run_call[dash_idx + 3], "--model")
+  t.assert_eq(run_call[dash_idx + 4], "gpt-test")
+  t.assert_eq(count_calls(fake, "kill"), 0)
+  t.assert_eq(count_calls(fake, "rm"), 0)
+end)
+
+t.test("projects.launch_manager reconnects to an existing manager without spawning", function()
+  local fake, _, projects = setup({
+    ls = { hidden_finished = 0, machines = {}, terminals = {} },
+    run = { address = "t-new", state = "live" },
+  })
+  local alpha = make_project_dir(fake, "alpha")
+  local project = add_project(projects, "Alpha", alpha)
+  fake:fixture("ls_manager", {
+    hidden_finished = 0,
+    machines = {},
+    terminals = {
+      { address = "t7", name = "old-manager", cwd = alpha, state = "live", status = "idle", turn = 2 },
+    },
+  })
+  fake:clear_log()
+
+  local err, result = t.call(projects.launch_manager, {
+    project_id = project.id,
+    agent_kind = "codex",
+  })
+  t.assert_nil(err)
+  t.assert_eq(result.launched, false)
+  t.assert_eq(result.reconnected, true)
+  t.assert_eq(result.manager.address, "t7")
+  t.assert_eq(result.manager.role, "manager")
+  t.assert_eq(result.manager.name, "Alpha manager")
+  t.assert_eq(result.manager.project_id, project.id)
+  t.assert_eq(count_calls(fake, "ls"), 1)
+  t.assert_eq(count_calls(fake, "run"), 0)
+  t.assert_eq(count_calls(fake, "kill"), 0)
+  t.assert_eq(count_calls(fake, "rm"), 0)
+end)
+
+t.test("projects.launch_manager ignores non-matching labeled managers", function()
+  local fake, _, projects = setup({
+    ls_manager = {
+      hidden_finished = 0,
+      machines = {},
+      terminals = {
+        { address = "t9", state = "live", labels = { ["herdr.project"] = "other", ["herdr.role"] = "manager" } },
+      },
+    },
+    run = { address = "t55", state = "live" },
+  })
+  local alpha = make_project_dir(fake, "alpha")
+  local project = add_project(projects, "Alpha", alpha)
+  fake:clear_log()
+  local err, result = t.call(projects.launch_manager, {
+    project_id = project.id,
+    agent_kind = "codex",
+  })
+  t.assert_nil(err)
+  t.assert_eq(result.launched, true)
+  t.assert_eq(result.reconnected, false)
+  t.assert_eq(result.manager.address, "t55")
+  t.assert_eq(count_calls(fake, "run"), 1)
+end)
+
+t.test("projects.launch_manager serializes concurrent launches per project", function()
+  local fake, _, projects = setup({
+    ls_manager = { hidden_finished = 0, machines = {}, terminals = {} },
+  })
+  local alpha = make_project_dir(fake, "alpha")
+  local project = add_project(projects, "Alpha", alpha)
+  local pid = project.id
+
+  fake:fixture("run_after", {
+    address = "t99",
+    cwd = alpha,
+    state = "live",
+    status = "idle",
+    turn = 0,
+  })
+  fake:fixture("ls_manager_after", {
+    hidden_finished = 0,
+    machines = {},
+    terminals = {
+      { address = "t99", cwd = alpha, state = "live", status = "idle", turn = 0 },
+    },
+  })
+  fake:script("ls_cmd.sh", [[
+if [ -f "$FAKE_HC_DIR/manager_exists" ]; then
+  cat "$FAKE_HC_DIR/ls_manager_after.json"
+else
+  cat "$FAKE_HC_DIR/ls_manager.json"
+fi]])
+  fake:script("run_cmd.sh", [[
+sleep 0.2
+touch "$FAKE_HC_DIR/manager_exists"
+cat "$FAKE_HC_DIR/run_after.json"]])
+  fake:clear_log()
+
+  local completed = 0
+  local results = {}
+  local function start(index)
+    projects.launch_manager({ project_id = pid, agent_kind = "codex" }, function(err, result)
+      results[index] = { err = err, result = result }
+      completed = completed + 1
+    end)
+  end
+  start(1)
+  start(2)
+
+  local ok = vim.wait(5000, function() return completed == 2 end, 10)
+  t.assert_true(ok, "both concurrent launch callbacks should complete")
+  t.assert_nil(results[1].err)
+  t.assert_nil(results[2].err)
+
+  local launched_count, reconnected_count = 0, 0
+  for _, entry in ipairs(results) do
+    if entry.result.launched then
+      launched_count = launched_count + 1
+    end
+    if entry.result.reconnected then
+      reconnected_count = reconnected_count + 1
+    end
+    t.assert_eq(entry.result.manager.address, "t99")
+  end
+  t.assert_eq(launched_count, 1)
+  t.assert_eq(reconnected_count, 1)
+  t.assert_eq(count_calls(fake, "run"), 1)
+  t.assert_eq(count_calls(fake, "kill"), 0)
+  t.assert_eq(count_calls(fake, "rm"), 0)
+end)
+
+t.test("projects.launch_manager reports unknown and missing agents without launching", function()
+  local fake, _, projects = setup({
+    ls_manager = { hidden_finished = 0, machines = {}, terminals = {} },
+    run = { address = "t42", state = "live" },
+  })
+  local alpha = make_project_dir(fake, "alpha")
+  local project = add_project(projects, "Alpha", alpha)
+  fake:clear_log()
+
+  local err, result = t.call(projects.launch_manager, {
+    project_id = project.id,
+    agent_kind = "does-not-exist",
+  })
+  t.assert_true(result == nil)
+  t.assert_error(err, "unknown_agent", "Unknown coding agent")
+  t.assert_true(type(err.available) == "table" and #err.available > 0)
+  t.assert_eq(count_calls(fake, "run"), 0)
+
+  t.configure(fake, { agents = { path = fake.base .. "/empty-bin" } })
+  projects = require("herdrctl.services.projects")
+  local err2, result2 = t.call(projects.launch_manager, {
+    project_id = project.id,
+    agent_kind = "codex",
+  })
+  t.assert_true(result2 == nil)
+  t.assert_error(err2, "agent_not_installed", "not installed")
+  t.assert_eq(count_calls(fake, "run"), 0)
+
+  local err3, result3 = t.call(projects.launch_manager, {
+    project_id = project.id,
+  })
+  t.assert_true(result3 == nil)
+  t.assert_error(err3, "no_agent_installed", "No supported coding agent")
+  t.assert_eq(count_calls(fake, "run"), 0)
+end)
+
+t.test("projects.launch_manager launches remote projects with --on and detected agent", function()
+  local detection = t.b64("codex\t/opt/bin/codex\n")
+  local fake, _, projects = setup({
+    exec = {
+      code = 0,
+      stdout = detection,
+      stderr = t.b64(""),
+      ms = 10,
+      signal = vim.NIL,
+      timed_out = false,
+      truncated = false,
+    },
+    ls_manager = { hidden_finished = 0, machines = {}, terminals = {} },
+    run = {
+      address = "prod/t8",
+      state = "live",
+      status = "idle",
+      cwd = "/srv/app",
+    },
+  })
+  local err, project = t.call(projects.add, {
+    name = "Remote",
+    path = "/srv/app",
+    machine_id = "prod",
+  })
+  t.assert_nil(err)
+  fake:clear_log()
+
+  local launch_err, result = t.call(projects.launch_manager, {
+    project_id = project.id,
+    agent_kind = "codex",
+  })
+  t.assert_nil(launch_err)
+  t.assert_eq(result.launched, true)
+  t.assert_eq(result.manager.address, "prod/t8")
+  t.assert_eq(result.manager.machine_id, "prod")
+  t.assert_eq(result.manager.role, "manager")
+
+  local run_call
+  for _, call in ipairs(fake:calls()) do
+    if call[1] == "run" then
+      run_call = call
+    end
+  end
+  t.assert_true(run_call ~= nil)
+  local ok_pairs, missing = has_arg_pairs(run_call, {
+    { "--on", "prod" },
+    { "--cwd", "/srv/app" },
+    { "--label", "herdr.project=" .. project.id },
+    { "--label", "herdr.role=manager" },
+  })
+  t.assert_true(ok_pairs, "remote run args missing " .. tostring(missing))
+  t.assert_eq(count_calls(fake, "run"), 1)
+end)
+
+t.test("projects.workers discovers workers by project and role labels", function()
+  local fake, _, projects = setup({
+    ls_worker = { hidden_finished = 0, machines = {}, terminals = {} },
+  })
+  local alpha = make_project_dir(fake, "alpha")
+  local project = add_project(projects, "Alpha", alpha)
+  local pid = project.id
+  fake:fixture("ls_manager", {
+    hidden_finished = 0,
+    machines = {},
+    terminals = {
+      {
+        address = "t19",
+        agent = "codex",
+        cwd = alpha,
+        state = "live",
+        status = "idle",
+        turn = 1,
+        labels = {
+          ["herdr.project"] = pid,
+          ["herdr.role"] = "manager",
+          ["herdr.agent"] = "codex",
+        },
+      },
+    },
+  })
+  fake:fixture("ls_worker", {
+    hidden_finished = 0,
+    machines = {},
+    terminals = {
+      {
+        address = "t20",
+        name = "worker-one",
+        agent = "opencode",
+        cwd = alpha,
+        state = "live",
+        status = "working",
+        turn = 3,
+        labels = {
+          ["herdr.project"] = pid,
+          ["herdr.role"] = "worker",
+          ["herdr.agent"] = "opencode",
+          ["herdr.model"] = "big-model",
+        },
+      },
+      {
+        address = "t21",
+        state = "live",
+        labels = { ["herdr.project"] = pid, ["herdr.role"] = "manager" },
+      },
+      {
+        address = "t22",
+        state = "live",
+        labels = { ["herdr.project"] = "someone-else", ["herdr.role"] = "worker" },
+      },
+      {
+        address = "t23",
+        name = "worker-two",
+        agent = "codex",
+        cwd = alpha,
+        state = "live",
+        turn = 0,
+      },
+      { address = "t24", state = "finished", labels = { ["herdr.project"] = pid, ["herdr.role"] = "worker" } },
+    },
+  })
+  fake:clear_log()
+
+  local err, result = t.call(projects.workers, { project_id = pid }, { expect_async = true })
+  t.assert_nil(err)
+  t.assert_eq(#result.workers, 2)
+  local w1, w2 = result.workers[1], result.workers[2]
+  t.assert_eq(w1.address, "t20")
+  t.assert_eq(w1.id, "t20")
+  t.assert_eq(w1.role, "worker")
+  t.assert_eq(w1.project_id, pid)
+  t.assert_eq(w1.agent_kind, "opencode")
+  t.assert_eq(w1.agent, "opencode")
+  t.assert_eq(w1.kind, "opencode")
+  t.assert_eq(w1.model, "big-model")
+  t.assert_eq(w1.status, "working")
+  t.assert_eq(w1.labels["herdr.project"], pid)
+  t.assert_eq(w1.labels["herdr.role"], "worker")
+  t.assert_eq(w2.address, "t23")
+  t.assert_eq(w2.role, "worker")
+  t.assert_eq(w2.project_id, pid)
+  t.assert_true(type(result.manager) == "table", "workers result should also include live manager for explorer")
+  t.assert_eq(result.manager.address, "t19")
+  t.assert_eq(result.manager.role, "manager")
+  t.assert_eq(result.manager.kind, "codex")
+  t.assert_eq(result.manager.name, "Alpha manager")
+
+  t.assert_eq(count_calls(fake, "ls"), 2)
+  local ls_call
+  for _, call in ipairs(fake:calls()) do
+    if call[1] == "ls" then
+      for i = 1, #call - 1 do
+        if call[i] == "--label" and call[i + 1] == "herdr.role=worker" then
+          ls_call = call
+        end
+      end
+    end
+  end
+  local ok_pairs = has_arg_pairs(ls_call, {
+    { "--label", "herdr.project=" .. pid },
+    { "--label", "herdr.role=worker" },
+  })
+  t.assert_true(ok_pairs, "worker discovery must filter by project and role labels")
+  t.assert_eq(count_calls(fake, "kill"), 0)
+  t.assert_eq(count_calls(fake, "rm"), 0)
+
+  local missing_err, missing_result = t.call(projects.workers, { project_id = "project-unknown" })
+  t.assert_true(missing_result == nil)
+  t.assert_error(missing_err, "not_found", "Project not found")
+end)
