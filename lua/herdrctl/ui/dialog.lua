@@ -176,7 +176,11 @@ function Dialog:_render()
     table.insert(lines, entry.text)
   end
 
-  local width = math.max(20, self.width)
+  local width = math.max(1, self.width or 20)
+  local max_width = math.max(1, vim.o.columns - 2)
+  if width > max_width then
+    width = max_width
+  end
   local extra = 0
   for _, line in ipairs(lines) do
     if #line > width then
@@ -184,7 +188,7 @@ function Dialog:_render()
     end
   end
   local height = math.max(1, #lines + extra)
-  height = math.min(height, math.max(1, vim.o.lines - 4))
+  height = math.min(height, math.max(1, vim.o.lines - 2))
 
   api.nvim_buf_set_option(self.buf, "modifiable", true)
   api.nvim_buf_set_lines(self.buf, 0, -1, false, lines)
@@ -209,7 +213,14 @@ function Dialog:_render()
 
   if api.nvim_win_is_valid(self.win) then
     local config = api.nvim_win_get_config(self.win)
+    local outer_width = width + 2
+    local outer_height = height + 2
+    local max_row = math.max(0, vim.o.lines - outer_height)
+    local max_col = math.max(0, vim.o.columns - outer_width)
+    config.width = width
     config.height = height
+    config.row = math.floor(max_row / 2)
+    config.col = math.floor(max_col / 2)
     pcall(api.nvim_win_set_config, self.win, config)
     if api.nvim_get_current_win() == self.win then
       local total = #visible_fields + 1
@@ -617,7 +628,7 @@ function M.open(opts)
 
   dialog.prev_win = api.nvim_get_current_win()
   local max_width = math.max(20, vim.o.columns - 4)
-  local width = math.min(dialog.width, max_width)
+  local width = math.min(dialog.width, max_width, math.max(1, vim.o.columns - 2))
   dialog.width = width
   local visible_count = 0
   for _, field in ipairs(dialog.fields) do
@@ -625,9 +636,12 @@ function M.open(opts)
       visible_count = visible_count + 1
     end
   end
-  local content_height = math.max(1, visible_count + 2)
-  local row = math.max(0, math.floor((vim.o.lines - content_height) / 2) - 1)
-  local col = math.max(0, math.floor((vim.o.columns - width) / 2))
+  local content_height = math.min(
+    math.max(1, visible_count + 2),
+    math.max(1, vim.o.lines - 2)
+  )
+  local row = math.floor(math.max(0, vim.o.lines - (content_height + 2)) / 2)
+  local col = math.floor(math.max(0, vim.o.columns - (width + 2)) / 2)
   dialog.buf = api.nvim_create_buf(false, true)
   vim.bo[dialog.buf].bufhidden = "wipe"
   vim.bo[dialog.buf].swapfile = false

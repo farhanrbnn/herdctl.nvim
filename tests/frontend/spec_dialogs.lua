@@ -337,6 +337,99 @@ test("add machine dialog hides SSH fields locally and ignores SSH fields after s
   h.assert_equals(add_calls[2].input, { label = "local-ignore-invalid", kind = "local" })
 end)
 
+test("add machine dialog geometry keeps borders and wrapped guidance on screen", function()
+  local workspace = require("herdrctl.ui.workspace")
+  local function assert_dialog_on_screen(dialog, label)
+    local pos = api.nvim_win_get_position(dialog.win)
+    local width = api.nvim_win_get_width(dialog.win)
+    local height = api.nvim_win_get_height(dialog.win)
+    local outer_width = width + 2
+    local outer_height = height + 2
+    h.assert_true(pos[1] >= 0, label .. ": top border on screen")
+    h.assert_true(pos[2] >= 0, label .. ": left border on screen")
+    h.assert_true(pos[1] + outer_height - 1 <= vim.o.lines - 1,
+      string.format("%s: bottom border on screen (row %d + outer height %d > %d lines)",
+        label, pos[1], outer_height, vim.o.lines))
+    h.assert_true(pos[2] + outer_width - 1 <= vim.o.columns - 1,
+      string.format("%s: right border on screen (col %d + outer width %d > %d columns)",
+        label, pos[2], outer_width, vim.o.columns))
+    local config = api.nvim_win_get_config(dialog.win)
+    h.assert_equals(config.relative, "editor")
+    h.assert_true(config.border ~= nil and config.border ~= "none", label .. ": rounded border exists")
+    return {
+      row = pos[1],
+      col = pos[2],
+      width = width,
+      height = height,
+      outer_width = outer_width,
+      outer_height = outer_height,
+    }
+  end
+
+  local function run_case(columns, lines)
+    vim.o.columns = columns
+    vim.o.lines = lines
+    local services = fixtures.make()
+    h.open_workspace(services, "/tmp/herdr-demo")
+    h.focus_explorer()
+    h.feed("A")
+    h.wait_for(1000, function()
+      return workspace.get_state().dialog ~= nil
+    end, string.format("machine dialog opens at %dx%d", columns, lines))
+    local dialog = workspace.get_state().dialog
+    local label = string.format("%dx%d", columns, lines)
+    assert_dialog_on_screen(dialog, label .. " local")
+
+    h.feed("j")
+    h.feed("<CR>")
+    h.assert_equals(dialog.values.kind, "ssh")
+    local ssh_geometry = assert_dialog_on_screen(dialog, label .. " ssh fields")
+
+    h.assert_true(dialog:set_value("label", "n"))
+    h.assert_true(dialog:set_value("target", "dev@2001:db8::1"))
+    h.assert_true(dialog:set_value("port", "2222"))
+    h.feed("s")
+    h.assert_false(dialog.closed)
+    h.assert_equals(dialog.error.kind, "validation")
+    h.assert_contains(dialog.error.message, "SSH config alias")
+    h.assert_equals(api.nvim_get_current_win(), dialog.win, label .. ": focus stays in dialog")
+    h.assert_equals(dialog.values.label, "n")
+    h.assert_equals(dialog.values.kind, "ssh")
+    h.assert_equals(dialog.values.target, "dev@2001:db8::1")
+    h.assert_equals(dialog.values.port, "2222")
+
+    local lines_buf = api.nvim_buf_get_lines(dialog.buf, 0, -1, false)
+    local error_line_number = nil
+    local error_line = nil
+    for index, line in ipairs(lines_buf) do
+      if line:find("Error [validation]:", 1, true) then
+        error_line_number = index
+        error_line = line
+        break
+      end
+    end
+    h.assert_true(error_line ~= nil, label .. ": validation error line visible in dialog")
+    h.assert_contains(error_line, "Unbracketed IPv6")
+    h.assert_contains(error_line, "SSH config alias")
+    local width = api.nvim_win_get_width(dialog.win)
+    local error_rows = math.ceil(api.nvim_strwidth(error_line) / width)
+    local required_height = (error_line_number - 1) + error_rows
+    h.assert_true(api.nvim_win_get_height(dialog.win) >= required_height,
+      string.format("%s: dialog height %d fits wrapped guidance %d",
+        label, api.nvim_win_get_height(dialog.win), required_height))
+
+    local error_geometry = assert_dialog_on_screen(dialog, label .. " validation error")
+    h.assert_true(error_geometry.height > ssh_geometry.height, label .. ": error grows dialog height")
+    h.assert_true(error_geometry.row < ssh_geometry.row, label .. ": position recentered after growth")
+    workspace.close()
+  end
+
+  run_case(40, 16)
+  run_case(40, 18)
+  run_case(80, 24)
+  run_case(120, 30)
+end)
+
 test("add project dialog preserves input on duplicate error and selects new project", function()
   local services, state, calls = fixtures.make()
   state.errors["projects.add"] = {
