@@ -38,6 +38,50 @@ function M.read_file(path)
   return content
 end
 
+function M.write_executable(path, text)
+  M.write_file(path, text)
+  vim.uv.fs_chmod(path, 493) -- 0755
+  return path
+end
+
+-- Parse fake executable logs: each CALL line holds tab-separated argv entries.
+function M.read_calls(path)
+  local content = M.read_file(path)
+  local calls = {}
+  if not content then
+    return calls
+  end
+  for line in content:gmatch("[^\n]+") do
+    if line ~= "" then
+      local args = {}
+      local first = true
+      for part in line:gmatch("[^\t]+") do
+        if first then
+          first = false
+        else
+          args[#args + 1] = part
+        end
+      end
+      calls[#calls + 1] = args
+    end
+  end
+  return calls
+end
+
+-- Build an isolated hc exec ExecResult fixture.
+function M.exec_result(stdout_text, opts)
+  opts = opts or {}
+  return {
+    code = opts.code ~= nil and opts.code or 0,
+    ms = opts.ms or 10,
+    signal = opts.signal ~= nil and opts.signal or vim.NIL,
+    stderr = opts.stderr_b64 ~= nil and opts.stderr_b64 or M.b64(opts.stderr or ""),
+    stdout = opts.stdout_b64 ~= nil and opts.stdout_b64 or M.b64(stdout_text or ""),
+    timed_out = opts.timed_out == true,
+    truncated = opts.truncated == true,
+  }
+end
+
 function M.assert_true(value, message)
   if not value then
     error(message or "expected a truthy value", 2)
@@ -144,6 +188,7 @@ function M.new_fake(initial)
 end
 
 function Fake:fixture(name, value)
+  self:remove(name)
   local base = self.dir .. "/" .. name
   local is_wrapper = type(value) == "table" and (
     value.json ~= nil or value.raw ~= nil or value.err ~= nil or value.empty ~= nil
