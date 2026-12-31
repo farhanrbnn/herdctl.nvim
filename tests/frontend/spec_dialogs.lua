@@ -67,14 +67,14 @@ test("add machine dialog supports keyboard editing and interactive SSH errors", 
   local interactive_error = {
     kind = "needs_login",
     message = "Adding SSH machine 'sshbox' requires an interactive SSH login.",
-    hint = "Run `hc machine add --name sshbox me@box` in an interactive terminal, then retry.",
+    hint = "Run `hc machine add --name sshbox me@box:2222` in an interactive terminal, then retry.",
     needs_terminal = true,
     interactive = {
-      argv = { "hc", "machine", "add", "--name", "sshbox", "me@box" },
-      command = "hc machine add --name sshbox me@box",
+      argv = { "hc", "machine", "add", "--name", "sshbox", "me@box:2222" },
+      command = "hc machine add --name sshbox me@box:2222",
       description = "Finish login interactively",
     },
-    interactive_command = "hc machine add --name sshbox me@box",
+    interactive_command = "hc machine add --name sshbox me@box:2222",
   }
   state.errors["machines.add"] = interactive_error
   local ws = h.open_workspace(services, "/tmp/herdr-demo")
@@ -95,6 +95,11 @@ test("add machine dialog supports keyboard editing and interactive SSH errors", 
   h.feed("j")
   h.feed("eme@box<Esc>")
   h.assert_equals(dialog.values.target, "me@box")
+  h.feed("j")
+  h.feed("e2222<Esc>")
+  h.assert_equals(dialog.values.port, "2222")
+  h.assert_contains(dialog_lines(dialog), "SSH target: me@box")
+  h.assert_contains(dialog_lines(dialog), "SSH port: 2222")
   h.feed("s")
   h.wait_for(1000, function()
     return dialog.error ~= nil and dialog.error.kind == "needs_login" and not dialog.submitting
@@ -102,8 +107,15 @@ test("add machine dialog supports keyboard editing and interactive SSH errors", 
   h.assert_false(dialog.closed, "dialog stays open after interactive SSH error")
   local lines = dialog_lines(dialog)
   h.assert_contains(lines, "Error [needs_login]: Adding SSH machine 'sshbox' requires an interactive SSH login.")
-  h.assert_contains(lines, "Hint: Run `hc machine add --name sshbox me@box` in an interactive terminal, then retry.")
-  h.assert_contains(lines, "Run: hc machine add --name sshbox me@box")
+  h.assert_contains(lines, "Hint: Run `hc machine add --name sshbox me@box:2222` in an interactive terminal, then retry.")
+  h.assert_contains(lines, "Run: hc machine add --name sshbox me@box:2222")
+  h.assert_contains(lines, "SSH target: me@box")
+  h.assert_contains(lines, "SSH port: 2222")
+  h.assert_equals(dialog.values.label, "sshbox")
+  h.assert_equals(dialog.values.kind, "ssh")
+  h.assert_equals(dialog.values.target, "me@box",
+    "backend error must retain the raw target field, not the composed value")
+  h.assert_equals(dialog.values.port, "2222")
   h.assert_equals(ws.last_error.kind, "needs_login")
   h.assert_equals(ws.status.kind, "error")
   h.assert_contains(h.transient_text(ws), "Error [needs_login]:")
@@ -111,7 +123,7 @@ test("add machine dialog supports keyboard editing and interactive SSH errors", 
     "errors are transient/details, not a permanent sidebar section")
   local add_calls = fixtures.calls_for(calls, "machines", "add")
   h.assert_equals(#add_calls, 1)
-  h.assert_equals(add_calls[1].input, { label = "sshbox", kind = "ssh", target = "me@box" })
+  h.assert_equals(add_calls[1].input, { label = "sshbox", kind = "ssh", target = "me@box:2222" })
 
   state.errors["machines.add"] = nil
   h.feed("s")
@@ -122,6 +134,207 @@ test("add machine dialog supports keyboard editing and interactive SSH errors", 
       and not current.loading.machines
   end, "machine add succeeds after error cleared")
   h.assert_equals(workspace.get_state().status.kind, "success")
+  add_calls = fixtures.calls_for(calls, "machines", "add")
+  h.assert_equals(#add_calls, 2)
+  h.assert_equals(add_calls[2].input, { label = "sshbox", kind = "ssh", target = "me@box:2222" },
+    "retry must compose the target once without duplicating the port")
+end)
+
+test("add machine dialog composes optional SSH ports and preserves blank targets", function()
+  local services, state, calls = fixtures.make()
+  h.open_workspace(services, "/tmp/herdr-demo")
+  local workspace = require("herdrctl.ui.workspace")
+  local cases = {
+    { label = "case-alias-blank", target = "prod", port = "", expected = "prod" },
+    { label = "case-alias-port", target = "prod", port = "2222", expected = "prod:2222" },
+    { label = "case-userhost-blank", target = "dev@server", port = "", expected = "dev@server" },
+    { label = "case-userhost-port", target = "dev@server", port = "2222", expected = "dev@server:2222" },
+    { label = "case-ipv4", target = "dev@192.0.2.10", port = "2222", expected = "dev@192.0.2.10:2222" },
+    { label = "case-ipv4-bare", target = "192.0.2.10", port = "2222", expected = "192.0.2.10:2222" },
+    { label = "case-inline-blank", target = "dev@server:2200", port = "", expected = "dev@server:2200" },
+    { label = "case-alias-inline-blank", target = "prod:2200", port = "", expected = "prod:2200" },
+    { label = "case-trim", target = " dev@server ", port = " 2222 ", expected = "dev@server:2222" },
+  }
+  for _, case in ipairs(cases) do
+    local dialog = workspace.open_machine_dialog()
+    h.assert_true(dialog ~= nil)
+    h.assert_equals(dialog.values.port, "")
+    h.assert_true(dialog:set_value("label", case.label))
+    h.assert_true(dialog:set_value("kind", "ssh"))
+    h.assert_true(dialog:set_value("target", case.target))
+    h.assert_true(dialog:set_value("port", case.port))
+    dialog:submit()
+    h.wait_for(2500, function()
+      local current = workspace.get_state()
+      return current ~= nil and current.dialog == nil
+        and current.selected_machine_id == case.label
+        and not current.loading.machines
+        and not current.loading.projects
+        and not current.loading.workers
+        and not current.loading.sessions
+    end, "machine " .. case.label .. " added")
+  end
+  local add_calls = fixtures.calls_for(calls, "machines", "add")
+  h.assert_equals(#add_calls, #cases)
+  local by_label = {}
+  for _, call in ipairs(add_calls) do
+    by_label[call.input.label] = call.input
+  end
+  for _, case in ipairs(cases) do
+    h.assert_equals(by_label[case.label], {
+      label = case.label,
+      kind = "ssh",
+      target = case.expected,
+    })
+  end
+  h.assert_equals(#state.machines, 2 + #cases)
+end)
+
+test("add machine dialog validates SSH port range, inline conflicts, and unbracketed IPv6", function()
+  local services, state, calls = fixtures.make()
+  local ws = h.open_workspace(services, "/tmp/herdr-demo")
+  local workspace = require("herdrctl.ui.workspace")
+  local dialog = workspace.open_machine_dialog()
+  h.assert_true(dialog:set_value("label", "invalid-case"))
+  h.assert_true(dialog:set_value("kind", "ssh"))
+
+  local function expect_error(target, port, needle)
+    h.assert_true(dialog:set_value("target", target))
+    h.assert_true(dialog:set_value("port", port))
+    local before = fixtures.count_calls(calls, "machines", "add")
+    dialog:submit()
+    h.assert_false(dialog.closed)
+    h.assert_equals(dialog.error.kind, "validation")
+    h.assert_contains(dialog.error.message, needle)
+    h.assert_equals(fixtures.count_calls(calls, "machines", "add"), before)
+    h.assert_equals(dialog.values.label, "invalid-case")
+    h.assert_equals(dialog.values.kind, "ssh")
+    h.assert_equals(dialog.values.target, target)
+    h.assert_equals(dialog.values.port, port)
+    local lines = dialog_lines(dialog)
+    h.assert_contains(lines, "Error [validation]: " .. dialog.error.message)
+    h.assert_contains(lines, "SSH target: " .. target)
+    h.assert_contains(lines, "SSH port: " .. port)
+  end
+
+  local invalid_port = "decimal number from 1 to 65535"
+  expect_error("dev@server", "abc", invalid_port)
+  expect_error("dev@server", "22 22", invalid_port)
+  expect_error("dev@server", "-1", invalid_port)
+  expect_error("dev@server", "0", invalid_port)
+  expect_error("dev@server", "65536", invalid_port)
+  expect_error("dev@server:2200", "2222", "enter the port once")
+  expect_error("dev@server:2222", "2222", "enter the port once")
+  expect_error("dev@2001:db8::1", "2222", "Unbracketed IPv6")
+  h.assert_contains(dialog.error.message, "SSH config alias")
+  h.assert_contains(dialog.error.message, "~/.ssh/config")
+  expect_error("2001:db8::1", "2222", "Unbracketed IPv6")
+  h.assert_contains(dialog.error.message, "SSH config alias")
+  h.assert_equals(fixtures.count_calls(calls, "machines", "add"), 0)
+
+  h.assert_true(dialog:set_value("label", "case-port-1"))
+  h.assert_true(dialog:set_value("target", "dev@server"))
+  h.assert_true(dialog:set_value("port", "1"))
+  dialog:submit()
+  h.wait_for(2500, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.dialog == nil
+      and current.selected_machine_id == "case-port-1"
+      and not current.loading.machines
+  end, "port 1 accepted")
+
+  local max_dialog = workspace.open_machine_dialog()
+  h.assert_true(max_dialog:set_value("label", "case-port-65535"))
+  h.assert_true(max_dialog:set_value("kind", "ssh"))
+  h.assert_true(max_dialog:set_value("target", "dev@server"))
+  h.assert_true(max_dialog:set_value("port", "65535"))
+  max_dialog:submit()
+  h.wait_for(2500, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.dialog == nil
+      and current.selected_machine_id == "case-port-65535"
+      and not current.loading.machines
+  end, "port 65535 accepted")
+  local add_calls = fixtures.calls_for(calls, "machines", "add")
+  h.assert_equals(#add_calls, 2)
+  h.assert_equals(add_calls[1].input, {
+    label = "case-port-1",
+    kind = "ssh",
+    target = "dev@server:1",
+  })
+  h.assert_equals(add_calls[2].input, {
+    label = "case-port-65535",
+    kind = "ssh",
+    target = "dev@server:65535",
+  })
+end)
+
+test("add machine dialog hides SSH fields locally and ignores SSH fields after switching to local", function()
+  local services, state, calls = fixtures.make()
+  local ws = h.open_workspace(services, "/tmp/herdr-demo")
+  local workspace = require("herdrctl.ui.workspace")
+  local dialog = workspace.open_machine_dialog()
+  h.assert_equals(dialog.values.target, "")
+  h.assert_equals(dialog.values.port, "")
+  h.assert_equals(#dialog.visible_fields, 2)
+  local lines = dialog_lines(dialog)
+  h.assert_contains(lines, "Label: ")
+  h.assert_contains(lines, "Kind: < local >")
+  h.assert_equals(lines:find("SSH target", 1, true), nil)
+  h.assert_equals(lines:find("SSH port", 1, true), nil)
+
+  h.feed("j")
+  h.feed("<CR>")
+  h.assert_equals(dialog.values.kind, "ssh")
+  h.assert_equals(#dialog.visible_fields, 4)
+  lines = dialog_lines(dialog)
+  h.assert_contains(lines, "SSH target: ")
+  h.assert_contains(lines, "SSH port: ")
+  h.assert_true(dialog:set_value("label", "local-switch"))
+  h.assert_true(dialog:set_value("target", "dev@server"))
+  h.assert_true(dialog:set_value("port", "2222"))
+  h.assert_contains(dialog_lines(dialog), "SSH target: dev@server")
+  h.assert_contains(dialog_lines(dialog), "SSH port: 2222")
+
+  h.feed("<CR>")
+  h.assert_equals(dialog.values.kind, "local")
+  h.assert_equals(#dialog.visible_fields, 2)
+  h.assert_equals(dialog.values.target, "dev@server")
+  h.assert_equals(dialog.values.port, "2222")
+  lines = dialog_lines(dialog)
+  h.assert_equals(lines:find("SSH target", 1, true), nil)
+  h.assert_equals(lines:find("SSH port", 1, true), nil)
+  dialog:submit()
+  h.wait_for(2500, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.dialog == nil
+      and current.selected_machine_id == "local"
+      and not current.loading.machines
+      and state.machines[1].label == "local-switch"
+  end, "local machine updated after switching from ssh")
+  local add_calls = fixtures.calls_for(calls, "machines", "add")
+  h.assert_equals(#add_calls, 1)
+  h.assert_equals(add_calls[1].input, { label = "local-switch", kind = "local" })
+  h.assert_equals(add_calls[1].input.target, nil)
+  h.assert_equals(add_calls[1].input.port, nil)
+
+  local invalid_dialog = workspace.open_machine_dialog()
+  h.assert_true(invalid_dialog:set_value("label", "local-ignore-invalid"))
+  h.assert_true(invalid_dialog:set_value("kind", "ssh"))
+  h.assert_true(invalid_dialog:set_value("target", "dev@2001:db8::1"))
+  h.assert_true(invalid_dialog:set_value("port", "not-a-port"))
+  h.assert_true(invalid_dialog:set_value("kind", "local"))
+  h.assert_equals(invalid_dialog.values.target, "dev@2001:db8::1")
+  h.assert_equals(invalid_dialog.values.port, "not-a-port")
+  invalid_dialog:submit()
+  h.wait_for(2500, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.dialog == nil
+      and state.machines[1].label == "local-ignore-invalid"
+  end, "local ignores invalid SSH fields")
+  add_calls = fixtures.calls_for(calls, "machines", "add")
+  h.assert_equals(#add_calls, 2)
+  h.assert_equals(add_calls[2].input, { label = "local-ignore-invalid", kind = "local" })
 end)
 
 test("add project dialog preserves input on duplicate error and selects new project", function()

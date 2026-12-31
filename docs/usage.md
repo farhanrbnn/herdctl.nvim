@@ -371,10 +371,13 @@ Dialogs are native floating form windows with buffer-local keys:
 
 Dialogs:
 
-- **Add machine** (`A`): Label, Kind (`local` or `ssh`), SSH target (required
-  for `ssh`). Local validation runs before any backend call. Backend errors
-  stay in the dialog with entered values preserved; they are also shown
-  transiently and kept in Status details.
+- **Add machine** (`A`): Label, Kind (`local` or `ssh`). Choosing `ssh` reveals
+  SSH target (required) and optional SSH port fields; they are hidden for
+  `local`, and local submissions ignore any SSH fields. Local validation runs
+  before any backend call (decimal ports 1–65535, no inline-port conflict, no
+  ambiguous unbracketed IPv6 with a separate port). Backend errors stay in the
+  dialog with entered values preserved; they are also shown transiently and
+  kept in Status details.
 - **Register project** (`a`): Name, Path, Machine. Backend validates path
   existence/type, duplicate name/path, and remote access. Errors keep the
   dialog open; success selects the project and loads its workers.
@@ -418,23 +421,57 @@ action, and interactive help returned by the backend.
 
 Press `A` in the sidebar (or Actions → **Add machine**):
 
-- **Local:** label-only. Calls `machines.add({ label, kind = "local" })`,
-  which verifies `hc server status --json` and persists the local label in
-  `machines.json`. The local machine `id` stays `local`.
-- **SSH:** label and target (for example `user@host`) are required. The
-  backend runs `hc machine add --json --name <label> <target>`. On success the
-  machine is added to the list and selected; its projects load (normally none
-  yet).
+- **Local:** label-only. The SSH target and port fields are hidden, and local
+  submission ignores them even if they were filled before switching Kind to
+  `local`. Calls `machines.add({ label, kind = "local" })`, which verifies
+  `hc server status --json` and persists the local label in `machines.json`.
+  The local machine `id` stays `local`.
+- **SSH:** Label, SSH target (required) and an optional SSH port are shown. The
+  target can be an SSH config alias (`prod`), `user@host` (`dev@server`),
+  `user@IPv4`, or an inline port (`dev@server:2200`). The backend runs
+  `hc machine add --json --name <label> <target>`; the frontend reuses that
+  single existing `target` argument and never sends a separate port field.
+  On success the machine is added to the list and selected; its projects load
+  (normally none yet).
+
+**Separate and inline SSH ports:**
+
+- **Blank SSH port leaves the target unchanged.** This covers SSH aliases
+  (`prod`), inline ports (`dev@server:2200`), and SSH config defaults (the
+  plugin never appends a default `:22`).
+- **A separate port is composed only at SSH submission.** Enter a decimal port
+  1–65535; leading/trailing spaces are trimmed. Examples:
+  - `dev@server` + port `2222` → `target = "dev@server:2222"`
+  - `prod` + port `2222` → `target = "prod:2222"`
+  - `dev@192.0.2.10` + port `2222` → `target = "dev@192.0.2.10:2222"`
+  - `192.0.2.10` + port `2222` → `target = "192.0.2.10:2222"`
+  - `dev@server` + blank port → `target = "dev@server"`
+  - `dev@server:2200` + blank port → `target = "dev@server:2200"`
+- **Enter a port once.** If the target already specifies an inline port and
+  the SSH port field is also filled (even with the same number), validation
+  rejects the form with a message asking for the port once in either field;
+  no `machines.add` call is made.
+- **Invalid ports are rejected locally.** Non-decimal text, `0`, and values
+  above `65535` fail validation before any backend call; `1` and `65535` are
+  accepted. Form values remain in place on validation and backend errors.
+- **Unbracketed IPv6 needs an SSH config alias.** `hc` 0.1.23 documents SSH
+  config aliases and `user@host:port` targets, not IPv6 target syntax. An
+  unbracketed IPv6 target such as `dev@2001:db8::1` with a separate SSH port is
+  rejected as ambiguous; the error explains how to add an SSH config alias (a
+  `Host` entry in `~/.ssh/config` with `HostName`/`Port`) and use that alias as
+  the target. With a blank SSH port, the target is left unchanged.
 
 If `hc` needs an interactive login during SSH add (password, passphrase, host
 key, or `needs_login`), the backend returns a normalized `needs_login` error
-asynchronously. The dialog stays open and displays `Error [needs_login]`,
-`Hint:`, and `Run:` with the exact command (for example
-`hc machine add --name prod user@host`, and a `hc machine login prod` repair
-command in the error payload). The same error also appears transiently near
-the terminal and remains in Actions → **Status details** with hint and
-Run/Login/Interactive fields. Run that command in an interactive terminal,
-finish authentication, then submit the dialog again or press `r`. Neovim is
+asynchronously using the same composed target once. The dialog stays open and
+displays `Error [needs_login]`, `Hint:`, and `Run:` with the exact command (for
+example `hc machine add --name prod dev@server:2222`, and a
+`hc machine login prod` repair command in the error payload), while retaining
+the raw SSH target and port form values. The same error also appears
+transiently near the terminal and remains in Actions → **Status details** with
+hint and Run/Login/Interactive fields. Run that command in an interactive
+terminal, finish authentication, then submit the dialog again or press `r`.
+Retry composes the same target once (no duplicated port suffix). Neovim is
 never blocked waiting for SSH input.
 
 Existing SSH profiles showing `needs_login` can be reconnected with
@@ -848,7 +885,7 @@ Common issues:
 | `hc executable not found in PATH` or `cli_missing` | Install Herdr Core so `hc` is executable on `PATH`, verify with `:checkhealth herdrctl`, then press `r`. Backend calls can use `HERDRCTL_HC_PATH` instead, but health checks PATH only. Plain `nvim` startup is unaffected. |
 | `storage_corrupt` | `projects.json` or `machines.json` is not valid JSON; the file is preserved untouched and the error names its path. Back up/inspect/repair or remove it manually, then refresh. |
 | `backend_unavailable` / "Backend service ... is unavailable" | Ensure the plugin was installed from the full repository (frontend `lua/herdrctl/ui/**` and backend `lua/herdrctl/services/**`, `lua/herdrctl/core/**`). Reinstall/sync the plugin, then run `:checkhealth herdrctl`. |
-| `needs_login` / interactive SSH message | Run the exact command shown after `Run:` (or `Hint:`) in a normal interactive terminal, complete host-key/password/login prompts, then retry the dialog action or press `r`. The plugin never blocks Neovim waiting for SSH input. Existing machines can use `hc machine login <label>`. |
+| `needs_login` / interactive SSH message | Run the exact command shown after `Run:` (or `Hint:`) in a normal interactive terminal, complete host-key/password/login prompts, then retry the dialog action or press `r`. Form values (including SSH target and port) stay intact and retry uses the same composed target once. The plugin never blocks Neovim waiting for SSH input. Existing machines can use `hc machine login <label>`. |
 | `invalid_path`, `duplicate_name`, `duplicate_path` | Project names are unique case-insensitively; local paths must exist and be directories (symlinked duplicates rejected); remote paths must be absolute starting `/` and exist on the remote machine. Edit the dialog values and resubmit; errors preserve input. |
 | No agents listed / `No installed agents` / `no_agent_installed` | Install a supported coding agent executable on the selected machine or configure candidates with `require("herdrctl.services.agents").configure({ candidates = ... })`. Detection checks executable presence only—not login, authentication, or model readiness. Check PATH in the environment Neovim/hc uses (remote detection runs over `hc exec --on`). |
 | `agent_not_installed`, `unknown_agent` | Pick an agent shown in the dialog (only installed candidates are listed) or add it to the configured candidates; reset/refresh after changing configuration. |
@@ -882,7 +919,7 @@ Contract:
 | Service method | Input | Success result |
 | --- | --- | --- |
 | `machines.list` | `{}` | `{ machines = { machine, ... } }` — local first (id `local`), then saved SSH profiles, normalized state/status. |
-| `machines.add` | `{ label, kind = "local"\|"ssh", target? }` | `machine` record. Local updates/persists local label; SSH runs `hc machine add`. |
+| `machines.add` | `{ label, kind = "local"\|"ssh", target? }` | `machine` record. Local updates/persists local label and ignores `target`; SSH runs `hc machine add` with the single `target` argument, which the dialog composes as `target:port` when an optional SSH port is provided (no separate `port` API field; interactive retry reuses the same target). |
 | `machines.status` | `{ id? }` | `machine_status` record; missing id/local checks local, SSH name/id looks up `hc machine ls`. |
 | `agents.detect` | `{ machine_id?, path?, candidates? }` | `{ agents = { { id, kind, name, command, path, installed = true, machine_id, models? }, ... } }` (installed only). |
 | `projects.list` | `{ machine_id? }` | `{ projects = { { id, name, path, machine_id, created_at }, ... } }`, optionally filtered by machine. |
@@ -948,9 +985,11 @@ guards across project/machine switches (including no project), Actions menu
 actions/submenus/focus restoration, attach-session scoping and warnings,
 terminal normal-mode shortcuts and untouched input keys, transient timeout and
 Status details with `notify_errors = false`, active context tags/details,
-dialog validation/errors, manager launch/reconnect, terminal tabs/detach/
-reopen, long names/resizing at 80/120/narrow widths, rendered layouts, and
-health.
+dialog validation/errors (including optional SSH port composition, blank/
+alias/inline targets, range boundaries, inline conflict, unbracketed IPv6
+guidance, SSH-to-local switching, value retention and retry), manager launch/
+reconnect, terminal tabs/detach/reopen, long names/resizing at 80/120/narrow
+widths, rendered layouts, and health.
 
 ## Merged MVP features and future work
 

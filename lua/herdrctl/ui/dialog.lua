@@ -51,6 +51,29 @@ function Dialog:_field_index(name)
   return nil
 end
 
+function Dialog:_field_visible(field)
+  if field.visible == nil then
+    return true
+  end
+  if type(field.visible) == "function" then
+    local ok, result = pcall(field.visible, self.values, self)
+    if not ok then
+      return false
+    end
+    return result ~= false
+  end
+  return field.visible ~= false
+end
+
+function Dialog:_line_for_field(field)
+  for line_number, candidate in ipairs(self._line_fields or {}) do
+    if candidate == field or (field.name ~= nil and candidate.name == field.name) then
+      return line_number
+    end
+  end
+  return nil
+end
+
 function Dialog:_active_index()
   return self.active or 1
 end
@@ -89,11 +112,17 @@ function Dialog:_render()
     return
   end
   local lines = {}
+  local visible_fields = {}
   local line_fields = {}
   for _, field in ipairs(self.fields) do
-    table.insert(lines, self:_field_text(field))
-    table.insert(line_fields, field)
+    if self:_field_visible(field) then
+      table.insert(visible_fields, field)
+      table.insert(lines, self:_field_text(field))
+      table.insert(line_fields, field)
+    end
   end
+  self.visible_fields = visible_fields
+  self._line_fields = line_fields
   table.insert(lines, "")
   self.action_spans = {}
   local action_col = 0
@@ -162,7 +191,7 @@ function Dialog:_render()
   api.nvim_buf_set_option(self.buf, "modifiable", false)
   api.nvim_buf_clear_namespace(self.buf, ns, 0, -1)
 
-  for index, field in ipairs(self.fields) do
+  for index, field in ipairs(visible_fields) do
     local prefix_len = #tostring(field.label) + 1
     local group = field.type == "info" and "HerdrDialogInfo" or "HerdrDialogLabel"
     api.nvim_buf_set_extmark(self.buf, ns, index - 1, 0, {
@@ -183,9 +212,10 @@ function Dialog:_render()
     config.height = height
     pcall(api.nvim_win_set_config, self.win, config)
     if api.nvim_get_current_win() == self.win then
-      local total = #self.fields + 1
+      local total = #visible_fields + 1
       local active = math.min(math.max(1, self.active), total)
-      if active <= #self.fields then
+      self.active = active
+      if active <= #visible_fields then
         api.nvim_win_set_cursor(self.win, { active, 0 })
       else
         local span = self.action_spans[1]
@@ -199,7 +229,7 @@ function Dialog:move(delta)
   if self.closed or self.editing then
     return
   end
-  local total = #self.fields + 1
+  local total = #(self.visible_fields or self.fields) + 1
   if total <= 0 then
     return
   end
@@ -210,14 +240,11 @@ function Dialog:move(delta)
 end
 
 function Dialog:_field_for_line(line_number)
-  if line_number < 1 or line_number > #self.fields then
-    return nil
-  end
-  return self.fields[line_number]
+  return (self._line_fields or {})[line_number]
 end
 
 function Dialog:_action_for_col(line_number, col)
-  if line_number ~= #self.fields + 2 then
+  if line_number ~= #(self.visible_fields or {}) + 2 then
     return nil
   end
   for _, span in ipairs(self.action_spans) do
@@ -235,11 +262,14 @@ function Dialog:_begin_edit(field)
   if self.closed or self.submitting or field.type ~= "text" or field.readonly then
     return
   end
-  local index = self:_field_index(field.name)
-  if not index then
+  if not self:_field_index(field.name) then
     return
   end
-  self.active = index
+  local line_number = self:_line_for_field(field)
+  if not line_number then
+    return
+  end
+  self.active = line_number
   self.editing = field
   self.edit_original = tostring(field.value or "")
   if not api.nvim_win_is_valid(self.win) then
@@ -247,13 +277,13 @@ function Dialog:_begin_edit(field)
   end
   api.nvim_set_current_win(self.win)
   api.nvim_buf_set_option(self.buf, "modifiable", true)
-  local line = api.nvim_buf_get_lines(self.buf, index - 1, index, false)[1] or ""
+  local line = api.nvim_buf_get_lines(self.buf, line_number - 1, line_number, false)[1] or ""
   local prefix = tostring(field.label) .. ": "
   if line:sub(1, #prefix) ~= prefix then
     line = prefix .. tostring(field.value or "")
-    api.nvim_buf_set_lines(self.buf, index - 1, index, false, { line })
+    api.nvim_buf_set_lines(self.buf, line_number - 1, line_number, false, { line })
   end
-  api.nvim_win_set_cursor(self.win, { index, #line })
+  api.nvim_win_set_cursor(self.win, { line_number, #line })
   vim.cmd("startinsert!")
 end
 
@@ -263,24 +293,22 @@ function Dialog:_finish_edit(commit)
   end
   local field = self.editing
   self.editing = nil
-  if commit and api.nvim_buf_is_valid(self.buf) then
-    local index = self:_field_index(field.name)
-    if index then
-      local line = api.nvim_buf_get_lines(self.buf, index - 1, index, false)[1] or ""
-      local prefix = tostring(field.label) .. ":"
-      local value
-      if line:sub(1, #prefix) == prefix then
-        value = line:sub(#prefix + 1)
-        if value:sub(1, 1) == " " then
-          value = value:sub(2)
-        end
-      else
-        value = line:match("^[^:]+:%s?(.*)$") or line
+  local line_number = self:_line_for_field(field)
+  if commit and line_number and api.nvim_buf_is_valid(self.buf) then
+    local line = api.nvim_buf_get_lines(self.buf, line_number - 1, line_number, false)[1] or ""
+    local prefix = tostring(field.label) .. ":"
+    local value
+    if line:sub(1, #prefix) == prefix then
+      value = line:sub(#prefix + 1)
+      if value:sub(1, 1) == " " then
+        value = value:sub(2)
       end
-      field.value = value
-      self.values[field.name] = value
+    else
+      value = line:match("^[^:]+:%s?(.*)$") or line
     end
-  else
+    field.value = value
+    self.values[field.name] = value
+  elseif not commit then
     field.value = self.edit_original
     self.values[field.name] = self.edit_original
   end
@@ -338,6 +366,9 @@ function Dialog:_activate()
 end
 
 function Dialog:set_value(name, value)
+  if self.closed then
+    return false
+  end
   local field = self.fields[self:_field_index(name) or 0]
   if not field then
     return false
@@ -535,6 +566,8 @@ function M.open(opts)
   dialog.fields = {}
   dialog.values = {}
   dialog.active = 1
+  dialog.visible_fields = {}
+  dialog._line_fields = {}
   dialog.action_spans = {}
   dialog.submitting = false
   dialog.error = nil
@@ -555,6 +588,7 @@ function M.open(opts)
       type = spec.type or "text",
       placeholder = spec.placeholder or "",
       readonly = spec.readonly == true,
+      visible = spec.visible,
       options = {},
       value = spec.value,
     }
@@ -585,7 +619,13 @@ function M.open(opts)
   local max_width = math.max(20, vim.o.columns - 4)
   local width = math.min(dialog.width, max_width)
   dialog.width = width
-  local content_height = math.max(1, #dialog.fields + 2)
+  local visible_count = 0
+  for _, field in ipairs(dialog.fields) do
+    if dialog:_field_visible(field) then
+      visible_count = visible_count + 1
+    end
+  end
+  local content_height = math.max(1, visible_count + 2)
   local row = math.max(0, math.floor((vim.o.lines - content_height) / 2) - 1)
   local col = math.max(0, math.floor((vim.o.columns - width) / 2))
   dialog.buf = api.nvim_create_buf(false, true)
