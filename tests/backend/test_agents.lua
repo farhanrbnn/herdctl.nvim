@@ -680,17 +680,19 @@ t.test("agents.models reports missing hc CLI for remote machines as cli_missing"
 end)
 
 local function call_counted(agents, input, timeout)
-  local count = 0
-  local err, result
+  local state = { count = 0, err = nil, result = nil }
   local started = vim.uv.hrtime()
   agents.models(input, function(e, r)
-    count = count + 1
-    err = e
-    result = r
+    state.count = state.count + 1
+    state.err = e
+    state.result = r
   end)
-  local ok = vim.wait(timeout or 1000, function() return count > 0 end, 5)
+  local ok = vim.wait(timeout or 1000, function() return state.count > 0 end, 5)
   local elapsed_ms = (vim.uv.hrtime() - started) / 1e6
-  return ok, err, result, count, elapsed_ms
+  local function get_count()
+    return state.count
+  end
+  return ok, state.err, state.result, get_count, elapsed_ms
 end
 
 t.test("agents.models streams stdout with a hard limit and reports once before timeout", function()
@@ -698,17 +700,17 @@ t.test("agents.models streams stdout with a hard limit and reports once before t
     agents = { "opencode" },
     stdout = string.rep("openai/gpt-5\n", 8), -- 104 bytes > 64 byte limit
     stall = 5,
-    agents_config = { models_max_output_bytes = 64, timeout_ms = 500 },
+    agents_config = { models_max_output_bytes = 64, timeout_ms = 1000 },
   })
-  local ok, err, result, count, elapsed_ms = call_counted(agents, { agent_kind = "opencode" }, 1500)
+  local ok, err, result, get_count, elapsed_ms = call_counted(agents, { agent_kind = "opencode" }, 1500)
   t.assert_true(ok, "stdout overflow callback did not arrive")
   t.assert_true(result == nil)
   t.assert_error(err, "output_too_large", "output limit")
   t.assert_eq(err.max_output_bytes, 64)
-  t.assert_true(elapsed_ms < 450, "stdout overflow must be reported before the 500ms timeout, got " .. tostring(elapsed_ms))
-  t.assert_eq(count, 1)
-  vim.wait(math.max(100, 600 - math.floor(elapsed_ms)), function() return false end, 10)
-  t.assert_eq(count, 1, "overflow must not trigger a second callback")
+  t.assert_true(elapsed_ms < 800, "stdout overflow must be reported before the 1000ms timeout, got " .. tostring(elapsed_ms))
+  t.assert_eq(get_count(), 1)
+  vim.wait(math.max(150, 1150 - math.floor(elapsed_ms)), function() return false end, 10)
+  t.assert_eq(get_count(), 1, "overflow must not trigger a second callback")
 end)
 
 t.test("agents.models streams stderr with a hard limit and reports once before timeout", function()
@@ -717,17 +719,17 @@ t.test("agents.models streams stderr with a hard limit and reports once before t
     stdout = "",
     stderr = string.rep("diagnostic-noise\n", 8), -- > 64 byte limit
     stall = 5,
-    agents_config = { models_max_output_bytes = 64, timeout_ms = 500 },
+    agents_config = { models_max_output_bytes = 64, timeout_ms = 1000 },
   })
-  local ok, err, result, count, elapsed_ms = call_counted(agents, { agent_kind = "opencode" }, 1500)
+  local ok, err, result, get_count, elapsed_ms = call_counted(agents, { agent_kind = "opencode" }, 1500)
   t.assert_true(ok, "stderr overflow callback did not arrive")
   t.assert_true(result == nil)
   t.assert_error(err, "output_too_large", "output limit")
   t.assert_eq(err.max_output_bytes, 64)
-  t.assert_true(elapsed_ms < 450, "stderr overflow must be reported before the 500ms timeout, got " .. tostring(elapsed_ms))
-  t.assert_eq(count, 1)
-  vim.wait(math.max(100, 600 - math.floor(elapsed_ms)), function() return false end, 10)
-  t.assert_eq(count, 1, "stderr overflow must not trigger a second callback")
+  t.assert_true(elapsed_ms < 800, "stderr overflow must be reported before the 1000ms timeout, got " .. tostring(elapsed_ms))
+  t.assert_eq(get_count(), 1)
+  vim.wait(math.max(150, 1150 - math.floor(elapsed_ms)), function() return false end, 10)
+  t.assert_eq(get_count(), 1, "stderr overflow must not trigger a second callback")
 end)
 
 t.test("agents.models stops a continuously writing child on overflow without a second callback", function()
@@ -743,20 +745,20 @@ done
   t.configure(fake, {
     agents = {
       path = bin,
-      timeout_ms = 400,
+      timeout_ms = 1000,
       models_max_output_bytes = 64,
       env = { FAKE_AGENT_LOG = log_path },
     },
   })
   local agents = require("herdrctl.services.agents")
-  local ok, err, result, count, elapsed_ms = call_counted(agents, { agent_kind = "opencode" }, 1500)
+  local ok, err, result, get_count, elapsed_ms = call_counted(agents, { agent_kind = "opencode" }, 1500)
   t.assert_true(ok, "continuous overflow callback did not arrive")
   t.assert_true(result == nil)
   t.assert_error(err, "output_too_large", "output limit")
-  t.assert_true(elapsed_ms < 450, "continuous overflow must be prompt, got " .. tostring(elapsed_ms))
-  t.assert_eq(count, 1)
-  vim.wait(math.max(100, 600 - math.floor(elapsed_ms)), function() return false end, 10)
-  t.assert_eq(count, 1, "continuous overflow must not trigger a second callback")
+  t.assert_true(elapsed_ms < 800, "continuous overflow must be prompt, got " .. tostring(elapsed_ms))
+  t.assert_eq(get_count(), 1)
+  vim.wait(math.max(150, 1150 - math.floor(elapsed_ms)), function() return false end, 10)
+  t.assert_eq(get_count(), 1, "continuous overflow must not trigger a second callback")
 end)
 
 t.test("agents.models accepts output exactly at the byte limit", function()
@@ -766,10 +768,10 @@ t.test("agents.models accepts output exactly at the byte limit", function()
     stdout = stdout,
     agents_config = { models_max_output_bytes = #stdout },
   })
-  local ok, err, result, count = call_counted(agents, { agent_kind = "opencode" }, 1000)
+  local ok, err, result, get_count = call_counted(agents, { agent_kind = "opencode" }, 1000)
   t.assert_true(ok, "exact-limit callback did not arrive")
   t.assert_nil(err)
-  t.assert_eq(count, 1)
+  t.assert_eq(get_count(), 1)
   t.assert_eq(result.models, { { id = "openai/gpt-5", label = "openai/gpt-5" } })
   t.assert_eq(result.source, "opencode")
   t.assert_eq(result.available, true)
@@ -782,12 +784,51 @@ t.test("agents.models timeout kills the listing and calls back exactly once", fu
     stall = 5,
     agents_config = { timeout_ms = 100 },
   })
-  local ok, err, result, count, elapsed_ms = call_counted(agents, { agent_kind = "opencode" }, 1500)
+  local ok, err, result, get_count, elapsed_ms = call_counted(agents, { agent_kind = "opencode" }, 1500)
   t.assert_true(ok, "timeout callback did not arrive")
   t.assert_true(result == nil)
   t.assert_error(err, "timeout", "timed out")
   t.assert_true(elapsed_ms < 500, "timeout should fire promptly, got " .. tostring(elapsed_ms))
-  t.assert_eq(count, 1)
+  t.assert_eq(get_count(), 1)
   vim.wait(300, function() return false end, 10)
-  t.assert_eq(count, 1, "timeout must not trigger a second callback")
+  t.assert_eq(get_count(), 1, "timeout must not trigger a second callback")
+end)
+
+t.test("agents.models counts combined stdout and stderr toward the output limit", function()
+  local stdout = string.rep("openai/gpt-5\n", 3) -- 39 bytes, below 64
+  local stderr = string.rep("warn\n", 7) -- 35 bytes, below 64
+  local _, agents = setup_models({
+    agents = { "opencode" },
+    stdout = stdout,
+    stderr = stderr,
+    agents_config = { models_max_output_bytes = 64 },
+  })
+  t.assert_true(#stdout < 64 and #stderr < 64, "each stream must be below the limit")
+  t.assert_true(#stdout + #stderr > 64, "combined streams must exceed the limit")
+  local ok, err, result, get_count = call_counted(agents, { agent_kind = "opencode" }, 1000)
+  t.assert_true(ok, "combined-limit callback did not arrive")
+  t.assert_true(result == nil)
+  t.assert_error(err, "output_too_large", "output limit")
+  t.assert_eq(err.max_output_bytes, 64)
+  t.assert_eq(get_count(), 1)
+  vim.wait(100, function() return false end, 10)
+  t.assert_eq(get_count(), 1, "combined overflow must call back once")
+end)
+
+t.test("call_counted exposes live count after a deliberately delayed second callback", function()
+  local stub = {
+    models = function(_, cb)
+      cb(nil, { models = {}, source = "stub" })
+      vim.defer_fn(function()
+        cb(nil, { models = {}, source = "stub" })
+      end, 60)
+    end,
+  }
+  local ok, err, result, get_count = call_counted(stub, { agent_kind = "stub" }, 300)
+  t.assert_true(ok, "stub callback did not arrive")
+  t.assert_nil(err)
+  t.assert_true(result ~= nil)
+  t.assert_eq(get_count(), 1, "first stub callback should be counted")
+  vim.wait(150, function() return false end, 10)
+  t.assert_eq(get_count(), 2, "live getter must observe the delayed second callback")
 end)
