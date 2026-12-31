@@ -842,6 +842,8 @@ t.test("projects.worker_workflow returns project-specific safe text and validate
     "no nested delegation",
     "no shell background jobs",
     "no polling loops",
+    "Run normal foreground checks and `hc send` reporting as needed",
+    "do not spawn child workers or subagents, use nested delegation, run shell background jobs, or enter polling loops",
     "Do not automatically migrate existing background jobs, start services, edit repository policy files, deploy, or merge",
     "How to tell when a worker is missing",
     "Failure handling",
@@ -851,6 +853,10 @@ t.test("projects.worker_workflow returns project-specific safe text and validate
   end
   t.assert_true(text:find(" --on ", 1, true) == nil, "local workflow must not include a remote --on launch flag")
   t.assert_true(text:find("Wait for further assignments instead of exiting.", 1, true) ~= nil)
+  t.assert_true(text:find("child processes", 1, true) == nil,
+    "assignment template must allow normal foreground child processes such as checks and hc reporting")
+  t.assert_true(text:find("Do not spawn subagents or child processes", 1, true) == nil,
+    "assignment template must not prohibit all child processes")
 
   local bad_input, bad_result = t.call(projects.worker_workflow, "not-a-table", { expect_async = true })
   t.assert_true(bad_result == nil)
