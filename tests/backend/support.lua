@@ -235,6 +235,23 @@ function Fake:script(filename, body)
   return path
 end
 
+local function split_tabs(line)
+  local parts = {}
+  local start = 1
+  while true do
+    local index = line:find("\t", start, true)
+    if not index then
+      parts[#parts + 1] = line:sub(start)
+      break
+    end
+    parts[#parts + 1] = line:sub(start, index - 1)
+    start = index + 1
+  end
+  return parts
+end
+
+-- fake_hc.sh logs each argv entry as a tab-separated base64 token so
+-- multiline arguments (such as startup workflow prompts) round-trip exactly.
 function Fake:calls()
   local content = M.read_file(self.log)
   local calls = {}
@@ -243,16 +260,20 @@ function Fake:calls()
   end
   for line in content:gmatch("[^\n]+") do
     if line ~= "" then
-      local args = {}
-      local first = true
-      for part in line:gmatch("[^\t]+") do
-        if first then
-          first = false
-        else
-          args[#args + 1] = part
+      local parts = split_tabs(line)
+      if parts[1] == "CALL" then
+        local args = {}
+        for index = 2, #parts do
+          local encoded = parts[index]
+          local value = ""
+          if encoded ~= "" then
+            local ok, decoded = pcall(vim.base64.decode, encoded)
+            value = ok and type(decoded) == "string" and decoded or encoded
+          end
+          args[#args + 1] = value
         end
+        calls[#calls + 1] = args
       end
-      calls[#calls + 1] = args
     end
   end
   return calls
