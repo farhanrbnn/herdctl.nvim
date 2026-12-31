@@ -7,6 +7,33 @@ local function dialog_lines(dialog)
   return table.concat(api.nvim_buf_get_lines(dialog.buf, 0, -1, false), "\n")
 end
 
+local function field_named(dialog, name)
+  for _, field in ipairs(dialog.fields or {}) do
+    if field.name == name then
+      return field
+    end
+  end
+  return nil
+end
+
+local function wait_model_state(dialog, state, timeout)
+  h.wait_for(timeout or 2000, function()
+    local field = field_named(dialog, "model")
+    return field ~= nil and field.picker_state == state
+  end, "model picker state " .. state)
+  return field_named(dialog, "model")
+end
+
+local function wait_manager_agents(workspace, timeout)
+  h.wait_for(timeout or 2000, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.dialog ~= nil
+      and current.dialog.values.agents_status == "2 installed"
+      and not current.loading.agents
+  end, "manager setup detects agents")
+  return workspace.get_state().dialog
+end
+
 test("add machine dialog validates fields and registers via machines.add", function()
   local services, state, calls = fixtures.make()
   local ws = h.open_workspace(services, "/tmp/herdr-demo")
@@ -497,23 +524,34 @@ test("manager setup detects agents, launches manager, and opens its terminal tab
 
   h.focus_explorer()
   h.feed("m")
-  h.wait_for(1500, function()
-    local current = workspace.get_state()
-    return current ~= nil and current.dialog ~= nil
-      and current.dialog.values.agents_status == "2 installed"
-      and not current.loading.agents
-  end, "manager dialog detects agents")
-  local dialog = workspace.get_state().dialog
+  local dialog = wait_manager_agents(workspace)
+  local model_field = wait_model_state(dialog, "ready")
   h.assert_equals(dialog.title, "Manager setup")
   h.assert_contains(dialog.values.project, "other")
   h.assert_equals(dialog.values.agent, "codex")
-  h.assert_equals(dialog.values.model, "gpt-5-codex")
+  h.assert_equals(dialog.values.model, "")
+  h.assert_equals(model_field.type, "picker")
+  h.assert_equals(model_field.picker_source, "codex")
+  h.assert_equals(#model_field.options, 3)
+  h.assert_contains(dialog_lines(dialog), "Model: < Agent default >")
+  h.assert_contains(dialog_lines(dialog), "Models: 3 listed · Source: codex")
   local detect_calls = fixtures.calls_for(calls, "agents", "detect")
   h.assert_equals(#detect_calls, 1)
   h.assert_equals(detect_calls[1].input.machine_id, "local")
+  local model_calls = fixtures.calls_for(calls, "agents", "models")
+  h.assert_equals(#model_calls, 1)
+  h.assert_equals(model_calls[1].input, { agent_kind = "codex", machine_id = "local" })
 
   h.assert_true(dialog:set_value("agent", "opencode"))
-  h.assert_true(dialog:set_value("model", "deepseek-v4.1-flash"))
+  h.assert_equals(dialog.values.model, "", "switching agent clears the previous model")
+  model_field = wait_model_state(dialog, "ready")
+  h.assert_equals(model_field.picker_source, "opencode")
+  h.assert_equals(#model_field.options, 3)
+  model_calls = fixtures.calls_for(calls, "agents", "models")
+  h.assert_equals(#model_calls, 2)
+  h.assert_equals(model_calls[2].input, { agent_kind = "opencode", machine_id = "local" })
+  h.assert_true(dialog:set_value("model", "openai/gpt-5"))
+  h.assert_equals(dialog.values.model, "openai/gpt-5")
   dialog:submit()
   h.wait_for(2000, function()
     local current = workspace.get_state()
@@ -528,7 +566,7 @@ test("manager setup detects agents, launches manager, and opens its terminal tab
   h.assert_equals(launch_calls[1].input, {
     project_id = "p-other",
     agent_kind = "opencode",
-    model = "deepseek-v4.1-flash",
+    model = "openai/gpt-5",
   })
   local attach_calls = fixtures.calls_for(calls, "sessions", "attach_info")
   h.assert_true(#attach_calls >= 1)
@@ -542,7 +580,7 @@ test("manager setup detects agents, launches manager, and opens its terminal tab
   h.assert_contains(ws.status.message, "other manager")
   local text = h.explorer_text(ws)
   h.assert_contains(text, "▸ other manager")
-  h.assert_contains(text, "working · opencode · deepseek-v4.1-fl")
+  h.assert_contains(text, "working · opencode · openai/gpt-5")
   h.assert_contains(text, "worker-3")
   h.assert_contains(text, "complete · agy · gemini")
   h.assert_true(#ws.agents == 2)
@@ -556,9 +594,8 @@ test("manager setup reconnects an existing manager without duplicating it", func
   local sessions_before = #state.sessions
 
   local dialog = workspace.open_manager_dialog()
-  h.wait_for(1000, function()
-    return dialog.values.agents_status == "2 installed" and not ws.loading.agents
-  end, "agents detected")
+  wait_manager_agents(workspace)
+  wait_model_state(dialog, "ready")
   local manager_info = nil
   for _, field in ipairs(dialog.fields) do
     if field.name == "manager" then
@@ -566,6 +603,7 @@ test("manager setup reconnects an existing manager without duplicating it", func
     end
   end
   h.assert_true(manager_info ~= nil and manager_info:find("demo manager", 1, true) ~= nil)
+  h.assert_equals(dialog.values.model, "")
   dialog:submit()
   h.wait_for(2000, function()
     local current = workspace.get_state()
@@ -577,11 +615,14 @@ test("manager setup reconnects an existing manager without duplicating it", func
   ws = workspace.get_state()
   local launch_calls = fixtures.calls_for(calls, "projects", "launch_manager")
   h.assert_equals(#launch_calls, 1)
-  h.assert_equals(launch_calls[1].input.project_id, "p-demo")
-  h.assert_equals(launch_calls[1].input.agent_kind, "codex")
+  h.assert_equals(launch_calls[1].input, {
+    project_id = "p-demo",
+    agent_kind = "codex",
+  }, "Agent default omits the model argument")
   h.assert_equals(#state.sessions, sessions_before, "reconnect must not create a new session")
   h.assert_equals(ws.terminals[1].session_id, "t-manager")
   h.assert_equals(ws.terminals[1].title, "demo manager")
+  h.assert_equals(ws.terminals[1].session.model, "gpt-5", "reconnect preserves the reported model")
   local text = h.explorer_text(ws)
   h.assert_contains(text, "▸ demo manager")
   h.assert_contains(text, "working · codex · gpt-5")
@@ -604,11 +645,14 @@ test("manager setup displays agent detection errors and empty agent lists", func
   h.wait_for(1000, function()
     return dialog.error ~= nil and dialog.error.kind == "hc_failed" and not ws.loading.agents
   end, "detection error shown")
+  wait_model_state(dialog, "error")
   h.assert_equals(dialog.values.agents_status, "Detection failed")
   h.assert_false(dialog.closed)
   local lines = dialog_lines(dialog)
   h.assert_contains(lines, "Error [hc_failed]: Could not detect coding agents")
   h.assert_contains(lines, "Hint: Make sure hc is installed and reachable.")
+  h.assert_contains(lines, "Model: < Agent default >")
+  h.assert_equals(#fixtures.calls_for(calls, "agents", "models"), 0)
   h.assert_equals(ws.last_error.kind, "hc_failed")
   h.assert_contains(h.transient_text(ws), "Error [hc_failed]:")
   dialog:submit()
@@ -623,14 +667,614 @@ test("manager setup displays agent detection errors and empty agent lists", func
   h.wait_for(1000, function()
     return dialog2.values.agents_status == "No installed agents" and not ws.loading.agents
   end, "empty agent list shown")
+  wait_model_state(dialog2, "unsupported")
   h.assert_equals(dialog2.error.kind, "agents_not_found")
-  h.assert_contains(dialog_lines(dialog2), "No installed agents detected")
+  local empty_lines = dialog_lines(dialog2)
+  h.assert_contains(empty_lines, "No installed agents detected")
+  h.assert_contains(empty_lines, "Model: < Agent default >")
+  h.assert_contains(empty_lines, "Models: unsupported")
   dialog2:submit()
   h.assert_equals(dialog2.error.kind, "validation")
   h.assert_contains(dialog2.error.message, "No installed agent selected")
   h.assert_equals(fixtures.count_calls(calls, "projects", "launch_manager"), 0)
+  h.assert_equals(#fixtures.calls_for(calls, "agents", "models"), 0)
   dialog2:cancel()
   h.assert_equals(workspace.get_state().dialog, nil)
+end)
+
+test("selecting a running worker still attaches and preserves its reported model", function()
+  local services, state, calls = fixtures.make()
+  local ws = h.open_workspace(services, "/tmp/herdr-demo")
+  local workspace = require("herdrctl.ui.workspace")
+  h.assert_contains(h.explorer_text(ws), "working · codex · gpt-5")
+  h.activate_explorer_line(ws, "worker-1")
+  h.wait_for(2000, function()
+    local current = workspace.get_state()
+    return current ~= nil and #current.terminals == 1
+  end, "running worker attaches")
+  ws = workspace.get_state()
+  local tab = ws.terminals[1]
+  h.assert_equals(tab.title, "worker-1")
+  h.assert_equals(tab.session_id, "t-worker-1")
+  h.assert_equals(tab.session.model, "gpt-5")
+  h.assert_contains(h.explorer_text(ws), "▸ worker-1")
+  h.assert_contains(h.explorer_text(ws), "working · codex · gpt-5")
+  h.assert_equals(fixtures.count_calls(calls, "projects", "launch_manager"), 0)
+end)
+
+test("manager setup model picker supports keyboard selection, filtering, and cancellation", function()
+  local services, state, calls = fixtures.make()
+  local ws = h.open_workspace(services, "/tmp/herdr-other")
+  local workspace = require("herdrctl.ui.workspace")
+  h.focus_explorer()
+  h.feed("m")
+  local dialog = wait_manager_agents(workspace)
+  local field = wait_model_state(dialog, "ready")
+  h.assert_equals(api.nvim_get_current_win(), dialog.win)
+
+  h.feed("j")
+  h.feed("j")
+  h.feed("j")
+  h.feed("<CR>")
+  h.assert_true(field.picker_open)
+  h.assert_equals(api.nvim_get_current_win(), dialog.win, "opening picker preserves focus")
+  local lines = dialog_lines(dialog)
+  h.assert_contains(lines, "Filter: (all)")
+  h.assert_contains(lines, "Agent default — omit model argument")
+  h.assert_contains(lines, "gpt-5-codex — GPT-5 Codex")
+  h.assert_contains(lines, "openai/gpt-5.1-codex — OpenAI GPT-5.1 Codex")
+  h.assert_contains(lines, "Source: codex")
+  h.assert_contains(lines, "Catalog only; access is not verified.")
+  h.assert_equals(field.picker_highlight, 1)
+  h.feed("j")
+  h.assert_equals(field.picker_highlight, 2)
+  h.feed("j")
+  h.assert_equals(field.picker_highlight, 3)
+  h.feed("k")
+  h.assert_equals(field.picker_highlight, 2)
+  h.feed("<CR>")
+  h.assert_false(field.picker_open)
+  h.assert_equals(dialog.values.model, "gpt-5-codex")
+  h.assert_contains(dialog_lines(dialog), "Model: < gpt-5-codex — GPT-5 Codex >")
+
+  h.feed("<CR>")
+  h.assert_true(field.picker_open)
+  h.feed("/mini<CR>")
+  h.assert_equals(field.picker_filter, "mini")
+  h.assert_true(field.picker_open, "committing a filter returns to the picker list")
+  lines = dialog_lines(dialog)
+  h.assert_contains(lines, "Filter: mini")
+  h.assert_contains(lines, "gpt-5-codex-mini — GPT-5 Codex Mini")
+  h.assert_equals(lines:find("openai/gpt-5.1-codex —", 1, true), nil)
+  h.assert_equals(#field.picker_entries, 2)
+  h.assert_equals(field.picker_entries[2].value, "gpt-5-codex-mini")
+  h.feed("<CR>")
+  h.assert_equals(dialog.values.model, "gpt-5-codex-mini",
+    "filter selects a listed model, not the filter text")
+
+  h.feed("<CR>")
+  h.feed("/not-a-model<Esc>")
+  h.assert_equals(field.picker_filter, "not-a-model")
+  h.assert_contains(dialog_lines(dialog), 'No models match "not-a-model"')
+  h.feed("<CR>")
+  h.assert_equals(dialog.values.model, "", "no-match filter falls back to Agent default only")
+
+  h.feed("<CR>")
+  h.feed("j")
+  h.feed("<Esc>")
+  h.assert_false(field.picker_open)
+  h.assert_false(dialog.closed)
+  h.assert_equals(dialog.values.model, "")
+  h.assert_equals(api.nvim_get_current_win(), dialog.win, "closing picker preserves focus")
+  h.feed("<Esc>")
+  h.assert_true(dialog.closed)
+  h.assert_equals(workspace.get_state().dialog, nil)
+  h.assert_equals(api.nvim_get_current_win(), ws.explorer_win, "dialog close restores focus")
+end)
+
+test("manager setup model loading allows Agent default launch and ignores late results after close", function()
+  local services, state, calls = fixtures.make()
+  local pending = {}
+  services.agents.models = function(input, cb)
+    table.insert(pending, { input = input, cb = cb })
+  end
+  local ws = h.open_workspace(services, "/tmp/herdr-other")
+  local workspace = require("herdrctl.ui.workspace")
+  local dialog = workspace.open_manager_dialog()
+  h.wait_for(1500, function()
+    return #pending == 1 and dialog.values.agents_status == "2 installed"
+      and not ws.loading.agents
+  end, "models request pending")
+  h.assert_equals(pending[1].input, { agent_kind = "codex", machine_id = "local" })
+  local field = field_named(dialog, "model")
+  h.assert_equals(field.picker_state, "loading")
+  h.assert_equals(dialog.values.model, "")
+  h.assert_contains(dialog_lines(dialog), "Model: < Agent default >")
+  h.assert_contains(dialog_lines(dialog), "Models: Loading...")
+
+  h.focus_win(dialog.win)
+  h.feed("j")
+  h.feed("j")
+  h.feed("j")
+  h.feed("<CR>")
+  h.assert_true(field.picker_open)
+  local lines = dialog_lines(dialog)
+  h.assert_contains(lines, "Agent default — omit model argument")
+  h.assert_contains(lines, "Models: Loading...")
+  h.assert_equals(lines:find("Retry model discovery", 1, true), nil)
+  h.feed("s")
+  h.assert_false(dialog.closed, "submit key is ignored while picker is open")
+  h.assert_equals(fixtures.count_calls(calls, "projects", "launch_manager"), 0)
+  h.feed("<CR>")
+  h.assert_false(field.picker_open)
+  h.assert_equals(dialog.values.model, "")
+  h.feed("s")
+  h.wait_for(2000, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.dialog == nil and #current.terminals == 1
+  end, "manager launches with Agent default while catalog loading")
+  local launch = fixtures.calls_for(calls, "projects", "launch_manager")
+  h.assert_equals(#launch, 1)
+  h.assert_equals(launch[1].input, { project_id = "p-other", agent_kind = "codex" },
+    "Agent default omits the model argument")
+
+  pending[1].cb(nil, {
+    models = { { id = "late-model", label = "Late Model" } },
+    source = "codex",
+  })
+  h.wait_pending(40)
+  h.assert_equals(workspace.get_state().dialog, nil)
+  h.assert_equals(fixtures.count_calls(calls, "projects", "launch_manager"), 1)
+end)
+
+test("manager setup model picker handles empty catalog and keyboard retry", function()
+  local services, state, calls = fixtures.make()
+  state.models.codex = { models = {}, source = "configured", available = true, fallback = true }
+  local ws = h.open_workspace(services, "/tmp/herdr-other")
+  local workspace = require("herdrctl.ui.workspace")
+  local dialog = workspace.open_manager_dialog()
+  local field = wait_model_state(dialog, "empty")
+  h.assert_equals(field.picker_source, "configured")
+  h.assert_true(field.picker_fallback)
+  h.assert_equals(#field.options, 0)
+  local lines = dialog_lines(dialog)
+  h.assert_contains(lines, "Model: < Agent default >")
+  h.assert_contains(lines, "Models: none listed · Source: configured (fallback)")
+
+  h.focus_win(dialog.win)
+  h.feed("j")
+  h.feed("j")
+  h.feed("j")
+  h.feed("<CR>")
+  h.assert_true(field.picker_open)
+  lines = dialog_lines(dialog)
+  h.assert_contains(lines, "Agent default — omit model argument")
+  h.assert_contains(lines, "Retry model discovery")
+  h.assert_contains(lines, "Source: configured (fallback)")
+  h.assert_equals(field.picker_highlight, 1)
+
+  state.models.codex = {
+    models = { { id = "fresh-model", label = "Fresh Model" } },
+    source = "configured",
+    available = true,
+  }
+  h.feed("j")
+  h.assert_equals(field.picker_highlight, 2)
+  h.feed("<CR>")
+  h.assert_equals(field.picker_state, "loading")
+  h.assert_true(field.picker_open, "retry keeps the picker open while loading")
+  h.assert_equals(fixtures.count_calls(calls, "agents", "models"), 2)
+  wait_model_state(dialog, "ready")
+  h.assert_equals(field.picker_source, "configured")
+  h.assert_equals(#field.options, 1)
+  h.assert_equals(field.options[1].value, "fresh-model")
+  h.assert_true(field.picker_open)
+  h.assert_contains(dialog_lines(dialog), "fresh-model — Fresh Model")
+  h.feed("j")
+  h.feed("<CR>")
+  h.assert_false(field.picker_open)
+  h.assert_equals(dialog.values.model, "fresh-model")
+  h.feed("s")
+  h.wait_for(2000, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.dialog == nil and #current.terminals == 1
+  end, "launch after catalog retry")
+  local launch = fixtures.calls_for(calls, "projects", "launch_manager")
+  h.assert_equals(#launch, 1)
+  h.assert_equals(launch[1].input, {
+    project_id = "p-other",
+    agent_kind = "codex",
+    model = "fresh-model",
+  })
+end)
+
+test("manager setup model picker handles unavailable sources with reason", function()
+  local services, state, calls = fixtures.make()
+  state.models.codex = {
+    models = {},
+    source = "unavailable",
+    available = false,
+    reason = "Model discovery is not configured for codex",
+    agent_kind = "codex",
+    machine_id = "local",
+  }
+  local ws = h.open_workspace(services, "/tmp/herdr-other")
+  local workspace = require("herdrctl.ui.workspace")
+  local dialog = workspace.open_manager_dialog()
+  local field = wait_model_state(dialog, "unsupported")
+  h.assert_equals(#field.options, 0)
+  h.assert_equals(dialog.values.model, "")
+  local lines = dialog_lines(dialog)
+  h.assert_contains(lines, "Model: < Agent default >")
+  h.assert_contains(lines, "Models: unsupported")
+  h.assert_contains(lines, "Model discovery is not configured for codex")
+  h.assert_contains(lines, "Source: unavailable")
+
+  h.focus_win(dialog.win)
+  h.feed("j")
+  h.feed("j")
+  h.feed("j")
+  h.feed("<CR>")
+  h.assert_true(field.picker_open)
+  lines = dialog_lines(dialog)
+  h.assert_contains(lines, "Agent default — omit model argument")
+  h.assert_contains(lines, "Retry model discovery")
+  h.feed("<Esc>")
+  h.assert_false(field.picker_open)
+
+  state.models.opencode = {
+    models = {},
+    source = "unavailable",
+    available = false,
+    reason = "No model source for opencode",
+    agent_kind = "opencode",
+    machine_id = "local",
+  }
+  h.feed("k")
+  h.feed("<CR>")
+  h.assert_equals(dialog.values.agent, "opencode")
+  h.assert_equals(dialog.values.model, "", "agent switch clears selection")
+  field = wait_model_state(dialog, "unsupported")
+  lines = dialog_lines(dialog)
+  h.assert_contains(lines, "No model source for opencode")
+  h.assert_contains(lines, "Source: unavailable")
+  h.assert_contains(lines, "Model: < Agent default >")
+  h.feed("s")
+  h.wait_for(2000, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.dialog == nil and #current.terminals == 1
+  end, "launch with Agent default after unavailable source")
+  local launch = fixtures.calls_for(calls, "projects", "launch_manager")
+  h.assert_equals(#launch, 1)
+  h.assert_equals(launch[1].input, { project_id = "p-other", agent_kind = "opencode" })
+end)
+
+test("manager setup model picker shows failure state, blocks submit while picking, and retries", function()
+  local services, state, calls = fixtures.make()
+  state.errors["agents.models"] = {
+    kind = "timeout",
+    message = "model listing timed out",
+    hint = "Retry or configure models",
+    interactive_command = "hc agent models codex",
+  }
+  local ws = h.open_workspace(services, "/tmp/herdr-other")
+  local workspace = require("herdrctl.ui.workspace")
+  local dialog = workspace.open_manager_dialog()
+  local field = wait_model_state(dialog, "error")
+  h.assert_equals(#field.options, 0)
+  h.assert_equals(dialog.values.model, "")
+  h.assert_true(field.picker_retryable)
+  local lines = dialog_lines(dialog)
+  h.assert_contains(lines, "Models: error [timeout]: model listing timed out")
+  h.assert_contains(lines, "Hint: Retry or configure models")
+  h.assert_contains(lines, "Run: hc agent models codex")
+  h.assert_contains(lines, "Model: < Agent default >")
+
+  h.focus_win(dialog.win)
+  h.feed("j")
+  h.feed("j")
+  h.feed("j")
+  h.feed("<CR>")
+  h.assert_true(field.picker_open)
+  lines = dialog_lines(dialog)
+  h.assert_contains(lines, "Agent default — omit model argument")
+  h.assert_contains(lines, "Retry model discovery")
+  h.feed("s")
+  h.assert_false(dialog.closed, "submit key cannot bypass open picker")
+  h.assert_equals(fixtures.count_calls(calls, "projects", "launch_manager"), 0)
+
+  state.errors["agents.models"] = nil
+  h.feed("r")
+  h.assert_equals(field.picker_state, "loading")
+  h.assert_equals(fixtures.count_calls(calls, "agents", "models"), 2)
+  wait_model_state(dialog, "ready")
+  h.assert_equals(field.picker_source, "codex")
+  h.assert_equals(#field.options, 3)
+  h.assert_true(field.picker_open)
+  h.feed("j")
+  h.feed("<CR>")
+  h.assert_equals(dialog.values.model, "gpt-5-codex")
+  h.assert_false(field.picker_open)
+  h.feed("s")
+  h.wait_for(2000, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.dialog == nil and #current.terminals == 1
+  end, "launch after retrying failed catalog")
+  local launch = fixtures.calls_for(calls, "projects", "launch_manager")
+  h.assert_equals(#launch, 1)
+  h.assert_equals(launch[1].input, {
+    project_id = "p-other",
+    agent_kind = "codex",
+    model = "gpt-5-codex",
+  })
+end)
+
+test("manager setup model picker distinguishes normalized model failure kinds and login errors", function()
+  local services, state, calls = fixtures.make()
+  state.errors["agents.models"] = {
+    kind = "output_too_large",
+    message = "model catalog output exceeded limit",
+  }
+  local ws = h.open_workspace(services, "/tmp/herdr-other")
+  local workspace = require("herdrctl.ui.workspace")
+  local dialog = workspace.open_manager_dialog()
+  local field = wait_model_state(dialog, "error")
+  local function assert_failure(case)
+    local lines = dialog_lines(dialog)
+    h.assert_contains(lines, "Models: error [" .. case.kind .. "]: " .. case.message)
+    if case.hint then
+      h.assert_contains(lines, "Hint: " .. case.hint)
+    end
+    local run = case.run or (case.interactive and case.interactive.command)
+    if run then
+      h.assert_contains(lines, "Run: " .. run)
+    end
+    h.assert_contains(lines, "Model: < Agent default >")
+    h.assert_equals(#field.options, 0)
+    h.assert_equals(dialog.values.model, "")
+    h.assert_true(field.picker_retryable)
+  end
+  assert_failure({ kind = "output_too_large", message = "model catalog output exceeded limit" })
+
+  h.focus_win(dialog.win)
+  h.feed("j")
+  h.feed("j")
+  h.feed("j")
+  h.feed("<CR>")
+  h.assert_true(field.picker_open)
+  local cases = {
+    { kind = "invalid_output", message = "could not parse model listing" },
+    { kind = "agent_models_failed", message = "agent models command failed" },
+    { kind = "agent_not_installed", message = "agent codex is not installed" },
+    {
+      kind = "needs_login",
+      message = "SSH login required for prod",
+      hint = "Login in an interactive terminal",
+      interactive = { command = "hc machine login prod" },
+    },
+    { kind = "timeout", message = "model listing timed out" },
+  }
+  for _, case in ipairs(cases) do
+    state.errors["agents.models"] = case
+    h.feed("r")
+    h.assert_equals(field.picker_state, "loading")
+    wait_model_state(dialog, "error")
+    assert_failure(case)
+    h.assert_true(field.picker_open, "failure keeps picker open with Agent default")
+    h.assert_contains(dialog_lines(dialog), "Agent default — omit model argument")
+  end
+  h.assert_equals(fixtures.count_calls(calls, "agents", "models"), 1 + #cases)
+
+  state.errors["agents.models"] = nil
+  h.feed("r")
+  wait_model_state(dialog, "ready")
+  h.assert_equals(field.picker_source, "codex")
+  h.assert_true(field.picker_open)
+end)
+
+test("manager setup model picker handles missing agents.models service with Agent default", function()
+  local services, state, calls = fixtures.make()
+  services.agents.models = nil
+  local ws = h.open_workspace(services, "/tmp/herdr-other")
+  local workspace = require("herdrctl.ui.workspace")
+  local dialog = workspace.open_manager_dialog()
+  local field = wait_model_state(dialog, "error")
+  h.assert_equals(#field.options, 0)
+  h.assert_equals(dialog.values.model, "")
+  h.assert_true(field.picker_retryable)
+  local lines = dialog_lines(dialog)
+  h.assert_contains(lines, "Models: error [backend_unavailable]:")
+  h.assert_contains(lines, "does not implement 'models()'")
+  h.assert_contains(lines, "Model: < Agent default >")
+  h.assert_false(dialog:set_value("model", "free-text-model"))
+  h.assert_equals(dialog.values.model, "")
+
+  h.focus_win(dialog.win)
+  h.feed("j")
+  h.feed("j")
+  h.feed("j")
+  h.feed("<CR>")
+  lines = dialog_lines(dialog)
+  h.assert_contains(lines, "Agent default — omit model argument")
+  h.assert_contains(lines, "Retry model discovery")
+  h.feed("<CR>")
+  h.assert_false(field.picker_open)
+  h.assert_equals(dialog.values.model, "")
+  h.feed("s")
+  h.wait_for(2000, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.dialog == nil and #current.terminals == 1
+  end, "launch with Agent default when models service is missing")
+  local launch = fixtures.calls_for(calls, "projects", "launch_manager")
+  h.assert_equals(#launch, 1)
+  h.assert_equals(launch[1].input, { project_id = "p-other", agent_kind = "codex" })
+end)
+
+test("manager setup validates selected model IDs against current options and rejects free text", function()
+  local services, state, calls = fixtures.make()
+  local ws = h.open_workspace(services, "/tmp/herdr-other")
+  local workspace = require("herdrctl.ui.workspace")
+  local dialog = workspace.open_manager_dialog()
+  local field = wait_model_state(dialog, "ready")
+  h.assert_true(dialog:set_value("model", "gpt-5-codex"))
+  h.assert_false(dialog:set_value("model", "free text"))
+  h.assert_false(dialog:set_value("model", "gpt-5"))
+  h.assert_equals(dialog.values.model, "gpt-5-codex")
+
+  dialog:set_picker("model", {
+    state = "ready",
+    options = { { id = "gpt-5-codex-mini", label = "GPT-5 Codex Mini" } },
+    source = "codex",
+    retryable = true,
+  })
+  h.assert_equals(dialog.values.model, "gpt-5-codex",
+    "stale selection remains until validation rejects it")
+  dialog:submit()
+  h.assert_false(dialog.closed)
+  h.assert_equals(dialog.error.kind, "validation")
+  h.assert_contains(dialog.error.message, "Selected model is not available")
+  h.assert_equals(fixtures.count_calls(calls, "projects", "launch_manager"), 0)
+
+  dialog.values.model = "free text"
+  dialog:submit()
+  h.assert_false(dialog.closed)
+  h.assert_equals(dialog.error.kind, "validation")
+  h.assert_equals(fixtures.count_calls(calls, "projects", "launch_manager"), 0)
+
+  h.assert_true(dialog:set_value("model", "gpt-5-codex-mini"))
+  dialog:submit()
+  h.wait_for(2000, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.dialog == nil and #current.terminals == 1
+  end, "launch after choosing listed model")
+  local launch = fixtures.calls_for(calls, "projects", "launch_manager")
+  h.assert_equals(#launch, 1)
+  h.assert_equals(launch[1].input, {
+    project_id = "p-other",
+    agent_kind = "codex",
+    model = "gpt-5-codex-mini",
+  })
+end)
+
+test("manager setup clears model on agent switch and ignores stale model results", function()
+  local services, state, calls = fixtures.make()
+  local pending = {}
+  services.agents.models = function(input, cb)
+    table.insert(pending, { input = input, cb = cb })
+  end
+  local ws = h.open_workspace(services, "/tmp/herdr-other")
+  local workspace = require("herdrctl.ui.workspace")
+  local dialog = workspace.open_manager_dialog()
+  h.wait_for(2000, function()
+    return #pending == 1 and dialog.values.agents_status == "2 installed"
+      and not ws.loading.agents
+  end, "initial models request")
+  h.assert_equals(pending[1].input, { agent_kind = "codex", machine_id = "local" })
+  local field = field_named(dialog, "model")
+  pending[1].cb(nil, {
+    models = {
+      { id = "codex-one", label = "Codex One" },
+      { id = "codex-two", label = "Codex Two" },
+    },
+    source = "codex",
+  })
+  wait_model_state(dialog, "ready")
+  h.assert_true(dialog:set_value("model", "codex-one"))
+  h.assert_equals(dialog.values.model, "codex-one")
+
+  h.assert_true(dialog:set_value("agent", "opencode"))
+  h.assert_equals(dialog.values.agent, "opencode")
+  h.assert_equals(dialog.values.model, "", "agent switch immediately clears prior choice")
+  h.assert_equals(field.picker_state, "loading")
+  h.assert_equals(#pending, 2)
+  h.assert_equals(pending[2].input, { agent_kind = "opencode", machine_id = "local" })
+
+  h.assert_true(dialog:set_value("agent", "codex"))
+  h.assert_equals(dialog.values.model, "")
+  h.assert_equals(#pending, 3)
+  h.assert_equals(pending[3].input.agent_kind, "codex")
+
+  pending[2].cb(nil, {
+    models = { { id = "stale-opencode", label = "Stale OpenCode" } },
+    source = "opencode",
+  })
+  h.wait_pending(40)
+  field = field_named(dialog, "model")
+  h.assert_equals(field.picker_state, "loading")
+  h.assert_equals(#field.options, 0)
+  h.assert_equals(field.picker_source, "")
+  h.assert_equals(dialog.values.model, "")
+
+  pending[3].cb(nil, {
+    models = { { id = "codex-current", label = "Codex Current" } },
+    source = "codex",
+  })
+  wait_model_state(dialog, "ready")
+  field = field_named(dialog, "model")
+  h.assert_equals(#field.options, 1)
+  h.assert_equals(field.options[1].value, "codex-current")
+  h.assert_equals(dialog.values.model, "")
+end)
+
+test("manager setup ignores stale model results after project, machine, and dialog changes", function()
+  local services, state, calls = fixtures.make()
+  local pending = {}
+  services.agents.models = function(input, cb)
+    table.insert(pending, { input = input, cb = cb })
+  end
+  local ws = h.open_workspace(services, "/tmp/herdr-demo")
+  local workspace = require("herdrctl.ui.workspace")
+  local dialog = workspace.open_manager_dialog()
+  h.wait_for(2000, function()
+    return #pending == 1 and dialog.values.agents_status == "2 installed"
+      and not ws.loading.agents
+  end, "initial project models request")
+  h.assert_equals(pending[1].input, { agent_kind = "codex", machine_id = "local" })
+
+  workspace.select_project("p-other")
+  h.assert_equals(workspace.get_state().selected_project_id, "p-other")
+  pending[1].cb(nil, {
+    models = { { id = "stale-project", label = "Stale Project" } },
+    source = "codex",
+  })
+  h.wait_pending(40)
+  local field = field_named(dialog, "model")
+  h.assert_equals(field.picker_state, "loading")
+  h.assert_equals(#field.options, 0)
+  h.assert_equals(dialog.values.model, "")
+  dialog:close()
+  h.assert_equals(workspace.get_state().dialog, nil)
+
+  local dialog2 = workspace.open_manager_dialog()
+  h.wait_for(2000, function()
+    return #pending == 2 and dialog2.values.agents_status == "2 installed"
+      and not ws.loading.agents
+  end, "second models request")
+  dialog2:close()
+  pending[2].cb(nil, {
+    models = { { id = "stale-closed", label = "Stale Closed" } },
+    source = "codex",
+  })
+  h.wait_pending(40)
+  field = field_named(dialog2, "model")
+  h.assert_equals(field.picker_state, "loading")
+  h.assert_equals(#field.options, 0)
+
+  local dialog3 = workspace.open_manager_dialog()
+  h.wait_for(2000, function()
+    return #pending == 3 and dialog3.values.agents_status == "2 installed"
+      and not ws.loading.agents
+  end, "third models request")
+  workspace.select_machine("prod")
+  pending[3].cb(nil, {
+    models = { { id = "stale-machine", label = "Stale Machine" } },
+    source = "codex",
+  })
+  h.wait_pending(40)
+  field = field_named(dialog3, "model")
+  h.assert_equals(field.picker_state, "loading")
+  h.assert_equals(#field.options, 0)
+  dialog3:close()
 end)
 
 test("help dialog opens with keyboard shortcut and closes", function()

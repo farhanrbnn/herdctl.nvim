@@ -245,8 +245,15 @@ Dialogs are floating form windows with buffer-local keys:
 - <CR> or e on a text field starts inline editing; <CR> or <Esc> while
   editing commits the field value.
 - <CR> or e on a select field cycles options.
+- <CR> or e on a picker field (Model) opens the keyboard picker. In the
+  picker: j/k or arrows/Tab/S-Tab move; / edits an inline filter (type, then
+  <CR>/<Esc> applies it); <CR>/e chooses Agent default or the highlighted
+  listed model; r retries discovery; <Esc>/q closes the picker without
+  changing the current selection. s/<C-s> is ignored while the picker is
+  open. Filtering cannot submit free text.
 - <CR> on the action row activates Save/Register/Launch or Cancel;
-  s/<C-s> submits; q/<Esc> in normal dialog mode cancels.
+  s/<C-s> submits; q/<Esc> in normal dialog mode cancels (or closes an open
+  picker first).
 
 Dialogs:
 - Add machine: Label, Kind (local/ssh). For ssh, SSH target (required) and
@@ -256,8 +263,13 @@ Dialogs:
 - Register project: Name, Path, Machine; calls `projects.add`. Errors preserve
   input; success selects the project and loads workers.
 - Manager setup: Project, Agents detection status, optional existing
-  Manager, Agent select (installed only), Model text; calls
-  `projects.launch_manager`. Shows Hint/Run for interactive login errors.
+  Manager, Agent select (installed only), and keyboard Model picker with
+  catalog source/status line. Choose a listed model ID or Agent default
+  (omits model argument); selected IDs are validated against current options,
+  free text is rejected, Agent switch clears choice. Loading, empty,
+  unavailable/unsupported, and failure states keep Agent default available
+  (retry via item or r). Calls `projects.launch_manager`; shows Hint/Run for
+  interactive login errors and keeps stale catalog results from applying.
 - Status details (Actions -> Status details): read-only Close-only float
   listing Selected project, Selected machine (kind/state), Machine
   reason/action/help when supplied, Agents, Status, separate Active
@@ -369,11 +381,42 @@ Manager setup (m) calls `agents.detect` for the project's machine:
   authentication, model availability, or runtime readiness.
 - Candidates are configurable through backend module configuration
   `require("herdrctl.services.agents").configure({ candidates = {...},
-  path = ... })` (not a top-level `setup()` option). `models` metadata can
-  suggest a default model; `args` and `model_args` control launch argv.
+  path = ... })` (not a top-level `setup()` option). `models` is optional
+  configured catalog metadata (takes precedence as source `configured`);
+  `args` and `model_args` control launch argv.
+
+Model picker (Manager setup):
+- Driven by `agents.models({ machine_id, agent_kind }, cb)`. Success returns
+  `{ models = {{id,label},...}, source, available, agent_kind, machine_id }`.
+  Sources: `configured` (candidate.models precedence), `opencode`
+  (`opencode models`), `codex` (`codex debug models --bundled`, shipped
+  offline catalog; no account availability guarantee), `agy` (`agy models`).
+- Picker shows `id — label` with exact provider/model ID first and status line
+  `Models: N listed · Source: ...` (adds `(fallback)` when reported).
+  Initial selection is Agent default. Choosing a listed ID sends exact
+  `model` to launch_manager; Agent default omits `model`. Selected IDs are
+  validated against current ready options at submit; free text/stale IDs are
+  rejected. Filter is search-only and never becomes a model ID.
+- Unconfigured Claude/Gemini/Aider return success
+  `{models={}, source="unavailable", available=false, reason,...}` with no
+  CLI call; picker shows unavailable/unsupported with reason and
+  `Source: unavailable`, distinct from empty available catalog
+  (`Models: none listed · Source: ...`).
+- Failures via `cb(err,nil)`: `timeout`, `output_too_large`,
+  `invalid_output`, `agent_models_failed`, `agent_not_installed`,
+  `needs_login` with interactive command, and missing service
+  `backend_unavailable`. Picker shows `Models: error [kind]: message` plus
+  Hint/Run; Agent default remains selectable. Empty/unavailable/error offer
+  Retry (item or r); loading shows Loading... with Agent default available.
+- Switching Agent immediately clears the previous choice and requests the new
+  catalog; late responses after agent/machine/project changes or dialog close
+  are ignored. Listing a model does not guarantee account access. Selecting a
+  running worker in the sidebar still attaches and preserves its reported
+  model; no worker launcher or running-session change.
 
 Launch/Reconnect calls `projects.launch_manager({ project_id, agent_kind?,
-model? })`:
+model? })` (Agent default omits model; existing-manager reconnect preserves
+its reported model):
 1. Finds a live (non-finished) manager via `hc ls --json --label
    herdr.project=<project-id> --label herdr.role=manager`. If found, returns
    that manager with `launched = false, reconnected = true` and spawns
@@ -584,6 +627,12 @@ JSON-like Lua tables; callback can be passed without input where applicable.
     -- separate port field; local ignores target; interactive retry reuses it
   machines.status({ id? }, cb) -> machine_status
   agents.detect({ machine_id?, path?, candidates? }, cb) -> { agents }
+  agents.models({ machine_id?, agent_kind }, cb)
+    -> { models={{id,label}}, source, available, agent_kind, machine_id }
+    -- sources configured/opencode/codex/agy; unconfigured Claude/Gemini/Aider
+    -- return {models={},source="unavailable",available=false,reason,...};
+    -- failures include timeout/output_too_large/invalid_output/
+    -- agent_models_failed/agent_not_installed/needs_login/backend_unavailable
   projects.list({ machine_id? }, cb) -> { projects }
   projects.add({ name, path, machine_id }, cb) -> project
   projects.launch_manager({ project_id, agent_kind?, model? }, cb)
@@ -635,8 +684,13 @@ tags/details, stale-response guards, configurable shortcuts/terminal input,
 long names/resizing at 80/120/narrow widths, rendered layouts, dialogs
 (including optional SSH port composition, blank/alias/inline targets, range
 limits, inline conflicts, IPv6 alias guidance, SSH-to-local switching, error
-retention and retry), manager launch/reconnect, terminal tabs/detach/reopen,
-and health.
+retention and retry), Manager model picker keyboard browse/filter/cancel,
+loading/empty/unavailable/failure retry states, source/fallback display,
+normalized failures and interactive login Run guidance, missing service,
+stale-result guards across agent/project/machine/dialog changes, selected-ID
+validation/free-text rejection, Agent default omission, exact launch payload,
+reconnect and running-worker preservation, terminal tabs/detach/reopen, and
+health.
 
 ================================================================================
 17. FEATURE STATUS AND FUTURE WORK                        *herdrctl-future*

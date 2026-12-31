@@ -149,12 +149,14 @@ HNVIM_NVIM=/opt/homebrew/bin/nvim hnvim .
    workers for the project load.
 3. Set up the manager: press `m` (or Actions → **Manager setup**). The
    **Manager setup** dialog calls `agents.detect` for the selected project's
-   machine and lists installed agents. Pick Agent and optionally enter Model,
-   then press `s` (`Launch / Reconnect`). The manager starts as a persistent
-   Herdr terminal with `herdr.project`, `herdr.role=manager`, and
+   machine and lists installed agents. Pick Agent, then press `<CR>` on
+   **Model** to open the keyboard picker; browse with `j`/`k`, filter with `/`,
+   and choose a listed model ID or **Agent default** (which omits the model
+   argument). Press `s` (`Launch / Reconnect`). The manager starts as a
+   persistent Herdr terminal with `herdr.project`, `herdr.role=manager`, and
    agent/model labels; its terminal attachment opens. If a live manager for
    the project already exists, the backend reconnects to it instead of spawning
-   another.
+   another and preserves its reported model.
 4. Work in terminals: type in the manager terminal. To return to the sidebar
    from terminal mode, press `<C-\><C-n>` then `<C-h>`. Press `t` to create a
    persistent shell tab; use `<Tab>`/`<S-Tab>` in normal mode or on the tab bar
@@ -365,9 +367,18 @@ Dialogs are native floating form windows with buffer-local keys:
 - `<CR>` or `e` on a text field: start inline editing at the end of the value.
   While editing, `<CR>` or `<Esc>` ends editing and commits the value.
 - `<CR>` or `e` on a select field: cycle options.
+- `<CR>` or `e` on a picker field (Model): open the keyboard picker. Inside
+  the picker, `j`/`k` (or arrows/`Tab`/`S-Tab`) move the highlight, `/` starts
+  an inline filter (type, then `<CR>`/`<Esc>` to apply it), `<CR>`/`e`
+  chooses the highlighted **Agent default** or listed model, `r` retries
+  discovery, and `<Esc>`/`q` closes the picker without changing the current
+  selection. `s`/`<C-s>` is ignored while the picker is open; close the picker
+  (or choose an item) before submitting. A second `<Esc>`/`q` cancels the
+  dialog. Filter text is only a search filter and can never be submitted as a
+  model ID.
 - `<CR>` on the action row: activate Save/Register/Launch or Cancel;
   `s`/`<C-s>` submits from anywhere in normal mode; `q`/`<Esc>` cancels the
-  dialog in normal mode.
+  dialog in normal mode (or closes an open picker first).
 
 Dialogs:
 
@@ -382,10 +393,17 @@ Dialogs:
   existence/type, duplicate name/path, and remote access. Errors keep the
   dialog open; success selects the project and loads its workers.
 - **Manager setup** (`m`): shows Project, agent detection status (`Agents`),
-  optional existing Manager, Agent select (installed agents only), and Model
-  text. Submit calls `projects.launch_manager`. Detection failures, empty
-  agent lists, and launch errors stay in the dialog with Hint/Run lines when
-  supplied; success opens or focuses the manager terminal.
+  optional existing Manager, Agent select (installed agents only), and a
+  keyboard **Model** picker with an inline catalog status/source line.
+  Choose a listed model ID or **Agent default** (omit the model argument).
+  Submit calls `projects.launch_manager`; selected IDs are validated against
+  the current catalog options and free text is never accepted. Loading,
+  retry, empty, unavailable/unsupported, and failure states keep Agent default
+  available. Detection failures, empty agent lists, catalog errors, and launch
+  errors stay in the dialog with Hint/Run lines when supplied; success opens
+  or focuses the manager terminal. Switching Agent immediately clears the
+  previous model choice, and late catalog responses are ignored after agent,
+  machine, project, or dialog changes.
 - **Status details**: read-only Close-only float listing Selected project,
   Selected machine (kind/state), Machine reason/action/help when supplied,
   Agents, Status, separate Active session/address/machine/project, and the
@@ -594,16 +612,66 @@ require("herdrctl.services.agents").configure({
 ```
 
 `configure` replaces the candidate list; include every agent you want to
-detect and launch. `models` is optional metadata used to suggest a default
-model in the dialog; `args` are prepended and `model_args` defaults to
-`--model {model}`. The dialog only lists installed candidates. If none are
-found, it shows `No installed agents` and refuses to submit; install a
-candidate or configure one.
+detect and launch. `models` is optional configured metadata used as the
+`configured` model catalog (and takes precedence when present); `args` are
+prepended and `model_args` defaults to `--model {model}`. The dialog only
+lists installed candidates. If none are found, it shows `No installed agents`
+and refuses to submit; install a candidate or configure one.
+
+### Model picker and catalogs
+
+Manager setup replaces the old Model text box with a keyboard picker driven by
+`agents.models({ machine_id, agent_kind }, cb)`. The picker starts on
+**Agent default** and shows `Agent default — omit model argument` plus catalog
+entries as `id — label` (exact provider/model ID first). Submitting with Agent
+default omits the `model` argument; choosing a listed model sends its exact ID.
+A selected ID is validated against the current ready options at submission;
+free text and stale IDs are rejected before any launch call.
+
+Catalog `source` values reported by the backend:
+
+- `configured` — configured `candidate.models` (takes precedence over CLI
+  discovery);
+- `opencode` — `opencode models`;
+- `codex` — `codex debug models --bundled` (shipped offline catalog; listing
+  does not guarantee account availability);
+- `agy` — `agy models`.
+
+Successful responses look like `{ models = { { id, label }, ... }, source,
+available = true, agent_kind = canonical_id, machine_id }`; if a fallback is
+reported (`fallback = true` or source text), the status line marks
+`(fallback)`. Unconfigured `claude`, `gemini`, and `aider` return success with
+`{ models = {}, source = "unavailable", available = false, reason,
+agent_kind, machine_id }` without running a CLI; the picker shows an
+unavailable/unsupported state with the reason and `Source: unavailable`. This
+is distinct from an available empty catalog (`available = true`, `models = {}`),
+shown as `Models: none listed · Source: <source>`.
+
+Normalized failures via `cb(err, nil)` — `timeout`, `output_too_large`,
+`invalid_output`, `agent_models_failed`, `agent_not_installed`, and `hc`
+`needs_login` with interactive command, plus missing service
+`backend_unavailable` — display `Models: error [kind]: message` with `Hint:`
+and `Run:` when supplied. Loading (`Models: Loading...`), empty, unavailable,
+and failure states all keep **Agent default** selectable; empty, unavailable,
+and failure states show a **Retry model discovery** action (or press `r` in
+the picker), and retry shows loading again. The picker panel always notes
+`Catalog only; access is not verified.` Catalog listings can include models the
+account cannot access; listing is not an availability guarantee.
+
+Changing Agent in the dialog immediately clears the previous model choice,
+starts a fresh request for the newly selected agent, and ignores late
+responses from older requests. Late results are also ignored after machine or
+project changes and after dialog close. Selecting a running worker in the
+sidebar still attaches to that worker's terminal and preserves its reported
+model; this feature adds no worker launcher and does not modify running
+sessions.
 
 ### Launch or reconnect a manager
 
 The Manager setup dialog calls
-`projects.launch_manager({ project_id, agent_kind?, model? })`. The backend:
+`projects.launch_manager({ project_id, agent_kind?, model? })`. **Agent
+default** omits `model`; a chosen catalog model supplies its exact listed ID.
+The backend:
 
 1. Looks for a live (non-finished) manager terminal for the project using
    `hc ls --json --label herdr.project=<project_id> --label herdr.role=manager`.
@@ -631,11 +699,14 @@ The Manager setup dialog calls
 
 On success the frontend opens or focuses the manager terminal: it resolves
 `hc get <address> --json` and attaches with `hc attach <address>` in a native
-terminal buffer, and refreshes workers/sessions. The manager terminal is
-labelled so the sidebar and reconnect logic find it later, including after
-Neovim restarts. Errors (`agent_not_installed`, `no_agent_installed`,
-`unknown_agent`, `needs_login`, `not_found`, `hc_failed`, etc.) stay in the
-dialog and are also shown transiently and in Actions → **Status details**.
+terminal buffer, and refreshes workers/sessions. Existing-manager reconnect
+does not spawn anything and preserves the manager's reported model; only a
+new launch uses the picker's chosen model or Agent default omission. The
+manager terminal is labelled so the sidebar and reconnect logic find it later,
+including after Neovim restarts. Errors (`agent_not_installed`,
+`no_agent_installed`, `unknown_agent`, `needs_login`, `not_found`,
+`hc_failed`, etc.) stay in the dialog and are also shown transiently and in
+Actions → **Status details**.
 `projects.workers` result.manager is authoritative for the sidebar manager row
 even when `sessions.list` also returns compact manager records; compact
 project records are trusted only when their explicit project id/label does not
@@ -886,6 +957,7 @@ Common issues:
 | `storage_corrupt` | `projects.json` or `machines.json` is not valid JSON; the file is preserved untouched and the error names its path. Back up/inspect/repair or remove it manually, then refresh. |
 | `backend_unavailable` / "Backend service ... is unavailable" | Ensure the plugin was installed from the full repository (frontend `lua/herdrctl/ui/**` and backend `lua/herdrctl/services/**`, `lua/herdrctl/core/**`). Reinstall/sync the plugin, then run `:checkhealth herdrctl`. |
 | `needs_login` / interactive SSH message | Run the exact command shown after `Run:` (or `Hint:`) in a normal interactive terminal, complete host-key/password/login prompts, then retry the dialog action or press `r`. Form values (including SSH target and port) stay intact and retry uses the same composed target once. The plugin never blocks Neovim waiting for SSH input. Existing machines can use `hc machine login <label>`. |
+| Model picker empty/unavailable/failed | An available empty catalog shows `Models: none listed · Source: ...`; an unconfigured Claude/Gemini/Aider source shows `Models: unsupported` with the backend reason and `Source: unavailable`; failures show `Models: error [kind]: ...` with Hint/Run when supplied. Agent default always remains selectable (and omits the model argument); open the picker and choose Retry or press `r` to request the catalog again. Listing a model does not verify account access. |
 | `invalid_path`, `duplicate_name`, `duplicate_path` | Project names are unique case-insensitively; local paths must exist and be directories (symlinked duplicates rejected); remote paths must be absolute starting `/` and exist on the remote machine. Edit the dialog values and resubmit; errors preserve input. |
 | No agents listed / `No installed agents` / `no_agent_installed` | Install a supported coding agent executable on the selected machine or configure candidates with `require("herdrctl.services.agents").configure({ candidates = ... })`. Detection checks executable presence only—not login, authentication, or model readiness. Check PATH in the environment Neovim/hc uses (remote detection runs over `hc exec --on`). |
 | `agent_not_installed`, `unknown_agent` | Pick an agent shown in the dialog (only installed candidates are listed) or add it to the configured candidates; reset/refresh after changing configuration. |
@@ -922,6 +994,7 @@ Contract:
 | `machines.add` | `{ label, kind = "local"\|"ssh", target? }` | `machine` record. Local updates/persists local label and ignores `target`; SSH runs `hc machine add` with the single `target` argument, which the dialog composes as `target:port` when an optional SSH port is provided (no separate `port` API field; interactive retry reuses the same target). |
 | `machines.status` | `{ id? }` | `machine_status` record; missing id/local checks local, SSH name/id looks up `hc machine ls`. |
 | `agents.detect` | `{ machine_id?, path?, candidates? }` | `{ agents = { { id, kind, name, command, path, installed = true, machine_id, models? }, ... } }` (installed only). |
+| `agents.models` | `{ machine_id?, agent_kind }` | Success `{ models = { { id, label }, ... }, source, available, agent_kind, machine_id }` with sources `configured` (candidate.models precedence), `opencode`, `codex` (`codex debug models --bundled` offline catalog), `agy`; unconfigured Claude/Gemini/Aider return `{ models = {}, source = "unavailable", available = false, reason, ... }` without a CLI call. Failures via `cb(err, nil)` include `timeout`, `output_too_large`, `invalid_output`, `agent_models_failed`, `agent_not_installed`, `needs_login` (interactive command), and `backend_unavailable`. |
 | `projects.list` | `{ machine_id? }` | `{ projects = { { id, name, path, machine_id, created_at }, ... } }`, optionally filtered by machine. |
 | `projects.add` | `{ name, path, machine_id }` | `project` record; validates/normalizes path (stored local path is normalized absolute preserving symlinks; realpath is used for duplicate detection, not storage), rejects duplicate name/path, persists atomically. |
 | `projects.launch_manager` | `{ project_id, agent_kind?, model? }` | `{ manager = session, launched = boolean, reconnected = boolean }`; reconnects if a live manager matches the exact project/role label query. |
@@ -987,9 +1060,14 @@ terminal normal-mode shortcuts and untouched input keys, transient timeout and
 Status details with `notify_errors = false`, active context tags/details,
 dialog validation/errors (including optional SSH port composition, blank/
 alias/inline targets, range boundaries, inline conflict, unbracketed IPv6
-guidance, SSH-to-local switching, value retention and retry), manager launch/
-reconnect, terminal tabs/detach/reopen, long names/resizing at 80/120/narrow
-widths, rendered layouts, and health.
+guidance, SSH-to-local switching, value retention and retry), Manager setup
+model picker keyboard browsing/filtering/cancellation, loading/empty/
+unavailable/failure retry states, source/fallback display, normalized failure
+kinds and interactive login Run guidance, missing service, stale-result
+guards across agent/project/machine/dialog changes, selected-ID validation and
+free-text rejection, Agent default omission, exact launch payload, reconnect
+and running-worker attachment preservation, terminal tabs/detach/reopen, long
+names/resizing at 80/120/narrow widths, rendered layouts, and health.
 
 ## Merged MVP features and future work
 

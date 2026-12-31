@@ -212,6 +212,35 @@ function M.make(opts)
     },
   })
 
+  state.models = deep(opts.models or {
+    codex = {
+      models = {
+        { id = "gpt-5-codex", label = "GPT-5 Codex" },
+        { id = "gpt-5-codex-mini", label = "GPT-5 Codex Mini" },
+        { id = "openai/gpt-5.1-codex", label = "OpenAI GPT-5.1 Codex" },
+      },
+      source = "codex",
+      available = true,
+    },
+    opencode = {
+      models = {
+        { id = "deepseek-v4.1-flash", label = "DeepSeek V4.1 Flash" },
+        { id = "openai/gpt-5", label = "GPT-5" },
+        { id = "anthropic/claude-sonnet-4", label = "Claude Sonnet 4" },
+      },
+      source = "opencode",
+      available = true,
+    },
+    agy = {
+      models = {
+        { id = "gemini-2.5-pro", label = "Gemini 2.5 Pro" },
+        { id = "gemini-2.5-flash", label = "Gemini 2.5 Flash" },
+      },
+      source = "agy",
+      available = true,
+    },
+  })
+
   local shell_counter = 0
   local manager_counter = 0
 
@@ -437,6 +466,52 @@ function M.make(opts)
         table.insert(agents, copy)
       end
       respond(cb, nil, { agents = agents })
+    end,
+    models = function(input, cb)
+      record("agents", "models", input)
+      if maybe_error("agents", "models", cb) then
+        return
+      end
+      local kind = type(input) == "table" and input.agent_kind or nil
+      local machine_id = type(input) == "table" and input.machine_id or nil
+      local entry = kind and state.models and state.models[kind] or nil
+      if entry == nil then
+        respond(cb, nil, {
+          models = {},
+          source = "unavailable",
+          available = false,
+          reason = "Model discovery is not configured for " .. tostring(kind),
+          agent_kind = kind,
+          machine_id = machine_id,
+        })
+        return
+      end
+      if type(entry) == "table" and entry.error ~= nil then
+        respond(cb, entry.error, nil)
+        return
+      end
+      if type(entry) ~= "table" then
+        respond(cb, nil, {
+          models = {},
+          source = "unavailable",
+          available = false,
+          reason = "Model discovery is not configured for " .. tostring(kind),
+          agent_kind = kind,
+          machine_id = machine_id,
+        })
+        return
+      end
+      local response = deep(entry)
+      if response.agent_kind == nil then
+        response.agent_kind = kind
+      end
+      if response.machine_id == nil then
+        response.machine_id = machine_id
+      end
+      if response.available == nil then
+        response.available = true
+      end
+      respond(cb, nil, response)
     end,
   }
 

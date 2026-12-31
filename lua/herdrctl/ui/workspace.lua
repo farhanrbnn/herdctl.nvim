@@ -819,7 +819,7 @@ local function apply_project_selection(ws, project)
     ws.workers = {}
     ws.workers_manager = nil
     ws.loading.workers = false
-    invalidate_tokens(ws, "workers")
+    invalidate_tokens(ws, "workers", "models")
     if next_id == nil then
       ws.manager_hint = nil
     elseif ws.manager_hint and tostring(ws.manager_hint.project_id) ~= tostring(next_id) then
@@ -1363,7 +1363,7 @@ function M.refresh()
   ws.workers_manager = nil
   ws.loading.workers = false
   ws.manager_hint = nil
-  invalidate_tokens(ws, "workers")
+  invalidate_tokens(ws, "workers", "models")
   set_status_state(ws, "info", "Refreshing...")
   render(ws)
   load_machines(ws, {
@@ -1419,7 +1419,7 @@ function M.select_machine(machine_id)
   if ws.selected_machine_id == machine.id then
     return true
   end
-  invalidate_tokens(ws, "projects", "sessions", "workers", "agents")
+  invalidate_tokens(ws, "projects", "sessions", "workers", "agents", "models")
   ws.selected_machine_id = machine.id
   ws.selected_project_id = nil
   ws.projects = {}
@@ -1446,7 +1446,7 @@ function M.select_project(project_id)
     return false
   end
   if project_id == nil or project_id == "" then
-    invalidate_tokens(ws, "workers")
+    invalidate_tokens(ws, "workers", "models")
     ws.loading.workers = false
     apply_project_selection(ws, nil)
     ws.unregistered_path = nil
@@ -1457,7 +1457,7 @@ function M.select_project(project_id)
   if not project then
     return false
   end
-  invalidate_tokens(ws, "workers")
+  invalidate_tokens(ws, "workers", "models")
   ws.selected_project_id = project.id
   ws.unregistered_path = nil
   ws.selection_user_set = true
@@ -2077,17 +2077,104 @@ function M.open_manager_dialog()
   else
     initial_status = "Detecting..."
   end
-  local dialog
+  local dialog = nil
+  local function current_machine_input()
+    local machine = selected_machine(ws)
+    return machine and model.input_id(machine) or ws.selected_machine_id
+  end
+  local function context_matches(request_project_id, request_machine_id)
+    if not alive(ws) or not dialog or dialog.closed or ws.dialog ~= dialog then
+      return false
+    end
+    if tostring(ws.selected_project_id or "") ~= tostring(request_project_id or "") then
+      return false
+    end
+    if tostring(current_machine_input() or "") ~= tostring(request_machine_id or "") then
+      return false
+    end
+    return true
+  end
+  local function request_models(agent_kind)
+    if not alive(ws) or not dialog or dialog.closed or ws.dialog ~= dialog then
+      return false
+    end
+    agent_kind = agent_kind or dialog.values.agent
+    if type(agent_kind) ~= "string" or agent_kind == "" then
+      dialog:set_value("model", "")
+      dialog:set_picker("model", {
+        state = "unsupported",
+        options = {},
+        message = "Select an installed agent first",
+        retryable = false,
+      })
+      return false
+    end
+    dialog:set_value("model", "")
+    dialog:set_picker("model", {
+      state = "loading",
+      options = {},
+      retryable = false,
+    })
+    local request_machine_id = current_machine_input()
+    local request_project_id = ws.selected_project_id
+    local input = { agent_kind = agent_kind }
+    if request_machine_id ~= nil and request_machine_id ~= "" then
+      input.machine_id = request_machine_id
+    end
+    local token = next_token(ws, "models")
+    backend.call("agents", "models", input, function(err, result)
+      if not token_ok(ws, "models", token) then
+        return
+      end
+      if not context_matches(request_project_id, request_machine_id) then
+        return
+      end
+      if dialog.values.agent ~= agent_kind then
+        return
+      end
+      if err then
+        local state_name = model.model_error_state(err)
+        dialog:set_picker("model", {
+          state = state_name,
+          options = {},
+          error = err,
+          message = state_name == "unsupported" and tostring(err.message or "") or "",
+          retryable = true,
+        })
+        return
+      end
+      local catalog = model.model_catalog(result)
+      local state_name = "ready"
+      if catalog.unsupported or catalog.available == false then
+        state_name = "unsupported"
+      elseif #catalog.models == 0 then
+        state_name = "empty"
+      end
+      dialog:set_picker("model", {
+        state = state_name,
+        options = catalog.models,
+        source = catalog.source,
+        fallback = catalog.fallback,
+        message = catalog.message,
+        retryable = true,
+      })
+    end)
+    return true
+  end
   dialog = dialogs.open_manager_setup(ws, {
     project = project,
     manager = existing_manager,
     agents = ws.detected_agents,
     agents_status = initial_status,
     report_error = report_dialog_error(ws),
+    on_request_models = function(_, agent_kind)
+      request_models(agent_kind)
+    end,
     on_close = function()
       if ws.dialog == dialog then
         ws.dialog = nil
       end
+      next_token(ws, "models")
     end,
     on_success = function(manager_raw, result)
       if not alive(ws) then
@@ -2139,6 +2226,13 @@ function M.open_manager_dialog()
     if err then
       dialog:set_value("agents_status", "Detection failed")
       dialog:set_error(err)
+      dialog:set_value("model", "")
+      dialog:set_picker("model", {
+        state = "error",
+        options = {},
+        error = err,
+        retryable = false,
+      })
       M.report_error(ws, err, "agents.detect")
       return
     end
@@ -2151,16 +2245,14 @@ function M.open_manager_dialog()
     end
     dialog:set_value("agents_status", count > 0 and (tostring(count) .. " installed") or "No installed agents")
     dialog:set_options("agent", options)
-    if count > 0 and (dialog.values.model == nil or dialog.values.model == "") then
-      local selected_kind = dialog.values.agent
-      for _, agent in ipairs(agents) do
-        if agent.installed and agent.kind == selected_kind and agent.default_model and agent.default_model ~= "" then
-          dialog:set_value("model", agent.default_model)
-          break
-        end
-      end
-    end
     if count == 0 then
+      dialog:set_value("model", "")
+      dialog:set_picker("model", {
+        state = "unsupported",
+        options = {},
+        message = "No installed agents detected",
+        retryable = false,
+      })
       dialog:set_error({
         kind = "agents_not_found",
         message = "No installed agents detected on this machine",
@@ -2169,8 +2261,22 @@ function M.open_manager_dialog()
         set_status_state(ws, "warn", "No installed agents detected")
         render(ws)
       end
-    elseif dialog.error and dialog.error.kind == "agents_not_found" then
-      dialog:clear_error()
+    else
+      if dialog.error and dialog.error.kind == "agents_not_found" then
+        dialog:clear_error()
+      end
+      local selected_agent = dialog.values.agent
+      if selected_agent ~= nil and selected_agent ~= "" then
+        request_models(selected_agent)
+      else
+        dialog:set_value("model", "")
+        dialog:set_picker("model", {
+          state = "unsupported",
+          options = {},
+          message = "Select an installed agent first",
+          retryable = false,
+        })
+      end
     end
   end)
   return dialog

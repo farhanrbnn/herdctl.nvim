@@ -298,6 +298,33 @@ function M.agent_options(agents)
   return options
 end
 
+local function picker_model_is_listed(form, value)
+  if value == nil or value == "" then
+    return true
+  end
+  if type(value) ~= "string" then
+    return false
+  end
+  local picker = nil
+  if form and form.fields then
+    for _, field in ipairs(form.fields) do
+      if field.name == "model" then
+        picker = field
+        break
+      end
+    end
+  end
+  if not picker or picker.type ~= "picker" or picker.picker_state ~= "ready" then
+    return false
+  end
+  for _, option in ipairs(picker.options or {}) do
+    if option.value == value then
+      return true
+    end
+  end
+  return false
+end
+
 function M.open_manager_setup(ws, ctx)
   ctx = ctx or {}
   local project = ctx.project
@@ -306,15 +333,6 @@ function M.open_manager_setup(ws, ctx)
   local initial_agent = ctx.initial_agent
   if initial_agent == nil and #agent_options > 0 then
     initial_agent = agent_options[1].value
-  end
-  local default_model = ""
-  if ctx.agents then
-    for _, agent in ipairs(ctx.agents) do
-      if agent.kind == initial_agent and agent.default_model then
-        default_model = agent.default_model
-        break
-      end
-    end
   end
   local fields = {
     {
@@ -347,12 +365,34 @@ function M.open_manager_setup(ws, ctx)
     type = "select",
     options = agent_options,
     value = initial_agent,
+    on_change = function(new_agent, old_agent, form)
+      if new_agent == old_agent then
+        return
+      end
+      form:set_value("model", "")
+      form:set_picker("model", {
+        state = "loading",
+        options = {},
+        retryable = false,
+      })
+      if ctx.on_request_models then
+        ctx.on_request_models(form, new_agent)
+      end
+    end,
   })
   table.insert(fields, {
     name = "model",
     label = "Model",
-    type = "text",
-    value = ctx.model or default_model,
+    type = "picker",
+    value = "",
+    picker_state = "loading",
+    picker_retryable = false,
+    on_retry = function(form, field)
+      local agent_kind = form.values.agent
+      if ctx.on_request_models and agent_kind ~= nil and agent_kind ~= "" then
+        ctx.on_request_models(form, agent_kind)
+      end
+    end,
   })
   local d
   d = dialog.open({
@@ -360,12 +400,15 @@ function M.open_manager_setup(ws, ctx)
     width = 66,
     submit_label = "Launch / Reconnect",
     fields = fields,
-    validate = function(values)
+    validate = function(values, form)
       if not project then
         return "Select a project first"
       end
       if values.agent == nil or values.agent == "" then
         return "No installed agent selected"
+      end
+      if not picker_model_is_listed(form, values.model) then
+        return "Selected model is not available for this agent; choose a listed model or Agent default"
       end
       return nil
     end,
@@ -374,8 +417,8 @@ function M.open_manager_setup(ws, ctx)
         project_id = model.input_id(project),
         agent_kind = values.agent,
       }
-      local selected_model = trim(values.model)
-      if selected_model ~= "" then
+      local selected_model = values.model
+      if type(selected_model) == "string" and selected_model ~= "" then
         input.model = selected_model
       end
       backend.call("projects", "launch_manager", input, function(err, result)

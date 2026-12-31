@@ -42,6 +42,61 @@ local function trim(value)
   return (tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
+local function normalize_picker_options(options)
+  local out = {}
+  local seen = {}
+  for _, option in ipairs(options or {}) do
+    local id = nil
+    local label = nil
+    if type(option) == "table" then
+      id = option.id
+      if id == nil then id = option.value end
+      if id == nil then id = option.model end
+      if id == nil then id = option.name end
+      label = option.label or option.name or id
+    elseif option ~= nil then
+      id = tostring(option)
+      label = id
+    end
+    if type(id) == "string" and id ~= "" and not seen[id] then
+      seen[id] = true
+      if type(label) ~= "string" or label == "" then
+        label = id
+      end
+      table.insert(out, { value = id, id = id, label = label })
+    end
+  end
+  return out
+end
+
+local function picker_option_text(option)
+  if option.label ~= "" and option.label ~= option.value then
+    return option.value .. " — " .. option.label
+  end
+  return option.value
+end
+
+local function picker_source_text(field)
+  local source = field.picker_source or ""
+  if field.picker_fallback then
+    if source == "" then
+      source = "fallback"
+    elseif not source:lower():find("fallback", 1, true) then
+      source = source .. " (fallback)"
+    end
+  end
+  return source
+end
+
+local function open_picker_field(dialog)
+  for _, field in ipairs(dialog.fields or {}) do
+    if field.type == "picker" and field.picker_open then
+      return field
+    end
+  end
+  return nil
+end
+
 function Dialog:_field_index(name)
   for index, field in ipairs(self.fields) do
     if field.name == name then
@@ -66,9 +121,21 @@ function Dialog:_field_visible(field)
 end
 
 function Dialog:_line_for_field(field)
-  for line_number, candidate in ipairs(self._line_fields or {}) do
-    if candidate == field or (field.name ~= nil and candidate.name == field.name) then
+  local line_fields = self._line_fields or {}
+  for line_number = 1, #line_fields do
+    local candidate = line_fields[line_number]
+    if type(candidate) == "table"
+        and (candidate == field or (field.name ~= nil and candidate.name == field.name)) then
       return line_number
+    end
+  end
+  return nil
+end
+
+function Dialog:_visible_index_of_field(field)
+  for index, candidate in ipairs(self.visible_fields or {}) do
+    if candidate == field or (field.name ~= nil and candidate.name == field.name) then
+      return index
     end
   end
   return nil
@@ -87,6 +154,76 @@ function Dialog:_selected_option(field)
   return nil
 end
 
+function Dialog:_picker_selected_text(field)
+  if field.value == nil or field.value == "" then
+    return "Agent default"
+  end
+  for _, option in ipairs(field.options or {}) do
+    if option.value == field.value then
+      return picker_option_text(option)
+    end
+  end
+  return tostring(field.value)
+end
+
+function Dialog:_picker_status_text(field)
+  local state = field.picker_state or "loading"
+  local source = picker_source_text(field)
+  local message = field.picker_message or ""
+  if state == "loading" then
+    return "Models: Loading..."
+  elseif state == "ready" then
+    local parts = { string.format("Models: %d listed", #(field.options or {})) }
+    if source ~= "" then
+      table.insert(parts, "Source: " .. source)
+    end
+    if message ~= "" then
+      table.insert(parts, message)
+    end
+    return table.concat(parts, " · ")
+  elseif state == "empty" then
+    local parts = { "Models: none listed" }
+    if source ~= "" then
+      table.insert(parts, "Source: " .. source)
+    end
+    if message ~= "" then
+      table.insert(parts, message)
+    end
+    return table.concat(parts, " · ")
+  elseif state == "unsupported" then
+    local parts = { "Models: unsupported" }
+    if message == "" then
+      message = "Model discovery is not supported for this agent"
+    end
+    table.insert(parts, message)
+    if source ~= "" then
+      table.insert(parts, "Source: " .. source)
+    end
+    return table.concat(parts, " · ")
+  end
+  local err = normalize_error(field.picker_error)
+  if err then
+    local parts = {
+      string.format("Models: error [%s]: %s", tostring(err.kind or "error"), tostring(err.message or "")),
+    }
+    if type(err.hint) == "string" and err.hint ~= "" then
+      table.insert(parts, "Hint: " .. err.hint)
+    end
+    local interactive_command = err.interactive_command
+    if not interactive_command and type(err.interactive) == "table" then
+      interactive_command = err.interactive.command
+    end
+    if type(interactive_command) == "string" and interactive_command ~= "" then
+      table.insert(parts, "Run: " .. interactive_command)
+    end
+    return table.concat(parts, " · ")
+  end
+  if message ~= "" then
+    return "Models: error · " .. message
+  end
+  return "Models: error"
+end
+
 function Dialog:_field_text(field)
   if field.type == "info" then
     local value = field.value
@@ -103,6 +240,9 @@ function Dialog:_field_text(field)
     local text = selected and selected.label or tostring(field.value or "")
     return tostring(field.label) .. ": < " .. text .. " >"
   end
+  if field.type == "picker" then
+    return tostring(field.label) .. ": < " .. self:_picker_selected_text(field) .. " >"
+  end
   local value = field.value ~= nil and tostring(field.value) or ""
   return tostring(field.label) .. ": " .. value
 end
@@ -114,16 +254,63 @@ function Dialog:_render()
   local lines = {}
   local visible_fields = {}
   local line_fields = {}
+  local field_line_numbers = {}
+  local line_groups = {}
+
+  local function add_line(text, field)
+    table.insert(lines, text)
+    local line_number = #lines
+    if field then
+      line_fields[line_number] = field
+      field_line_numbers[field.name] = line_number
+    else
+      line_fields[line_number] = false
+    end
+    return line_number
+  end
+
+  local function add_extra(text, group)
+    local line_number = add_line(text, nil)
+    if group then
+      line_groups[line_number] = group
+    end
+    return line_number
+  end
+
   for _, field in ipairs(self.fields) do
     if self:_field_visible(field) then
       table.insert(visible_fields, field)
-      table.insert(lines, self:_field_text(field))
-      table.insert(line_fields, field)
+      add_line(self:_field_text(field), field)
+      if field.type == "picker" then
+        field.picker_line_number = field_line_numbers[field.name]
+        field.picker_highlight_line = nil
+        field.picker_filter_line = nil
+        local status_group = field.picker_state == "error" and "HerdrDialogError" or nil
+        field.picker_status_line = add_extra(self:_picker_status_text(field), status_group)
+        if field.picker_open then
+          self:_picker_sync(field)
+          local filter_text = "Filter: " .. ((field.picker_filter and field.picker_filter ~= "") and field.picker_filter or "(all)")
+          field.picker_filter_line = add_extra(filter_text, "HerdrDialogInfo")
+          for index, entry in ipairs(field.picker_entries or {}) do
+            local selected = entry.selectable and index == field.picker_highlight
+            local marker = selected and "▸ " or "  "
+            local line_number = add_extra(marker .. entry.label)
+            if selected then
+              field.picker_highlight_line = line_number
+            end
+          end
+          add_extra("j/k move · / filter · Enter choose · r retry · Esc close", "HerdrDialogInfo")
+          add_extra("Catalog only; access is not verified.", "HerdrDialogInfo")
+        end
+      end
     end
   end
   self.visible_fields = visible_fields
   self._line_fields = line_fields
+  self._field_line_numbers = field_line_numbers
+  self._line_groups = line_groups
   table.insert(lines, "")
+  line_fields[#lines] = false
   self.action_spans = {}
   local action_col = 0
   local action_line_parts = {}
@@ -150,6 +337,8 @@ function Dialog:_render()
   local action_line = table.concat(action_line_parts)
   table.insert(lines, action_line)
   local action_line_number = #lines
+  line_fields[#lines] = false
+  self.action_line_number = action_line_number
 
   local status_lines = {}
   if self.submitting then
@@ -171,9 +360,9 @@ function Dialog:_render()
       table.insert(status_lines, { text = "Run: " .. interactive_command, group = "HerdrDialogWarn" })
     end
   end
-  local status_start = #lines + 1
   for _, entry in ipairs(status_lines) do
-    table.insert(lines, entry.text)
+    local line_number = add_extra(entry.text, entry.group)
+    entry.line = line_number
   end
 
   local width = math.max(1, self.width or 20)
@@ -195,20 +384,47 @@ function Dialog:_render()
   api.nvim_buf_set_option(self.buf, "modifiable", false)
   api.nvim_buf_clear_namespace(self.buf, ns, 0, -1)
 
-  for index, field in ipairs(visible_fields) do
-    local prefix_len = #tostring(field.label) + 1
-    local group = field.type == "info" and "HerdrDialogInfo" or "HerdrDialogLabel"
-    api.nvim_buf_set_extmark(self.buf, ns, index - 1, 0, {
-      end_col = math.min(prefix_len, #lines[index]),
-      hl_group = group,
-    })
+  for _, field in ipairs(visible_fields) do
+    local line_number = field_line_numbers[field.name]
+    if line_number then
+      local prefix_len = #tostring(field.label) + 1
+      local group = field.type == "info" and "HerdrDialogInfo" or "HerdrDialogLabel"
+      api.nvim_buf_set_extmark(self.buf, ns, line_number - 1, 0, {
+        end_col = math.min(prefix_len, #lines[line_number]),
+        hl_group = group,
+      })
+    end
   end
-  for offset, entry in ipairs(status_lines) do
-    local line_index = status_start + offset - 2
-    api.nvim_buf_set_extmark(self.buf, ns, line_index, 0, {
-      end_col = #entry.text,
-      hl_group = entry.group,
-    })
+  for _, entry in ipairs(status_lines) do
+    if entry.line then
+      api.nvim_buf_set_extmark(self.buf, ns, entry.line - 1, 0, {
+        end_col = #entry.text,
+        hl_group = entry.group,
+      })
+    end
+  end
+  for line_number, group in pairs(line_groups) do
+    if lines[line_number] and #lines[line_number] > 0 then
+      api.nvim_buf_set_extmark(self.buf, ns, line_number - 1, 0, {
+        end_col = #lines[line_number],
+        hl_group = group,
+      })
+    end
+  end
+  for _, field in ipairs(visible_fields) do
+    if field.type == "picker" then
+      if field.picker_open and field.picker_highlight_line and lines[field.picker_highlight_line] then
+        api.nvim_buf_set_extmark(self.buf, ns, field.picker_highlight_line - 1, 0, {
+          line_hl_group = "PmenuSel",
+        })
+      end
+      if field.picker_open and field.picker_filter_line and lines[field.picker_filter_line] then
+        api.nvim_buf_set_extmark(self.buf, ns, field.picker_filter_line - 1, 0, {
+          end_col = #lines[field.picker_filter_line],
+          hl_group = "HerdrDialogInfo",
+        })
+      end
+    end
   end
 
   if api.nvim_win_is_valid(self.win) then
@@ -223,14 +439,28 @@ function Dialog:_render()
     config.col = math.floor(max_col / 2)
     pcall(api.nvim_win_set_config, self.win, config)
     if api.nvim_get_current_win() == self.win then
-      local total = #visible_fields + 1
-      local active = math.min(math.max(1, self.active), total)
-      self.active = active
-      if active <= #visible_fields then
-        api.nvim_win_set_cursor(self.win, { active, 0 })
+      local picker = open_picker_field(self)
+      if picker then
+        if picker.picker_filter_editing and picker.picker_filter_line then
+          local filter_line = lines[picker.picker_filter_line] or ""
+          api.nvim_win_set_cursor(self.win, { picker.picker_filter_line, #filter_line })
+        elseif picker.picker_highlight_line then
+          api.nvim_win_set_cursor(self.win, { picker.picker_highlight_line, 0 })
+        elseif picker.picker_line_number then
+          api.nvim_win_set_cursor(self.win, { picker.picker_line_number, 0 })
+        end
       else
-        local span = self.action_spans[1]
-        api.nvim_win_set_cursor(self.win, { action_line_number, span and span.start_col or 0 })
+        local total = #visible_fields + 1
+        local active = math.min(math.max(1, self.active), total)
+        self.active = active
+        if active <= #visible_fields then
+          local field = visible_fields[active]
+          local line_number = field_line_numbers[field.name] or active
+          api.nvim_win_set_cursor(self.win, { line_number, 0 })
+        else
+          local span = self.action_spans[1]
+          api.nvim_win_set_cursor(self.win, { action_line_number, span and span.start_col or 0 })
+        end
       end
     end
   end
@@ -251,11 +481,15 @@ function Dialog:move(delta)
 end
 
 function Dialog:_field_for_line(line_number)
-  return (self._line_fields or {})[line_number]
+  local field = (self._line_fields or {})[line_number]
+  if type(field) == "table" then
+    return field
+  end
+  return nil
 end
 
 function Dialog:_action_for_col(line_number, col)
-  if line_number ~= #(self.visible_fields or {}) + 2 then
+  if line_number ~= self.action_line_number then
     return nil
   end
   for _, span in ipairs(self.action_spans) do
@@ -280,7 +514,7 @@ function Dialog:_begin_edit(field)
   if not line_number then
     return
   end
-  self.active = line_number
+  self.active = self:_visible_index_of_field(field) or self.active
   self.editing = field
   self.edit_original = tostring(field.value or "")
   if not api.nvim_win_is_valid(self.win) then
@@ -341,8 +575,254 @@ function Dialog:_cycle_select(field)
     end
   end
   local next_index = (current % #field.options) + 1
+  local old_value = field.value
   field.value = field.options[next_index].value
   self.values[field.name] = field.value
+  if field.value ~= old_value and type(field.on_change) == "function" then
+    pcall(field.on_change, field.value, old_value, self)
+  end
+  self:_render()
+end
+
+function Dialog:_picker_entries(field)
+  local entries = {
+    {
+      kind = "default",
+      value = "",
+      label = "Agent default — omit model argument",
+      selectable = true,
+    },
+  }
+  local state = field.picker_state or "loading"
+  if state == "ready" then
+    local filter = (field.picker_filter or ""):lower()
+    local matched = false
+    for _, option in ipairs(field.options or {}) do
+      local text = picker_option_text(option)
+      local haystack = (option.value .. " " .. option.label .. " " .. text):lower()
+      if filter == "" or haystack:find(filter, 1, true) then
+        matched = true
+        table.insert(entries, {
+          kind = "model",
+          value = option.value,
+          label = text,
+          selectable = true,
+        })
+      end
+    end
+    if not matched and filter ~= "" then
+      table.insert(entries, {
+        kind = "status",
+        label = 'No models match "' .. tostring(field.picker_filter or "") .. '"',
+        selectable = false,
+      })
+    end
+  elseif state == "empty" or state == "unsupported" or state == "error" then
+    if field.picker_retryable then
+      table.insert(entries, {
+        kind = "retry",
+        label = "Retry model discovery",
+        selectable = true,
+      })
+    end
+  end
+  return entries
+end
+
+function Dialog:_picker_sync(field)
+  local previous = (field.picker_entries or {})[field.picker_highlight or 0]
+  local previous_key = nil
+  if type(previous) == "table" and previous.selectable then
+    previous_key = previous.kind == "model" and ("model:" .. previous.value) or previous.kind
+  end
+  local entries = self:_picker_entries(field)
+  field.picker_entries = entries
+  local target = nil
+  if field.picker_highlight ~= nil and previous_key then
+    for index, entry in ipairs(entries) do
+      local key = entry.selectable
+        and (entry.kind == "model" and ("model:" .. entry.value) or entry.kind)
+        or nil
+      if key == previous_key then
+        target = index
+        break
+      end
+    end
+  end
+  if not target then
+    local filter = field.picker_filter or ""
+    if field.picker_highlight == nil and filter ~= "" then
+      for index, entry in ipairs(entries) do
+        if entry.selectable and entry.kind == "model" then
+          target = index
+          break
+        end
+      end
+    end
+    if not target then
+      for index, entry in ipairs(entries) do
+        if entry.selectable
+            and ((field.value == "" and entry.kind == "default")
+              or (entry.kind == "model" and entry.value == field.value)) then
+          target = index
+          break
+        end
+      end
+    end
+  end
+  if not target then
+    for index, entry in ipairs(entries) do
+      if entry.selectable then
+        target = index
+        break
+      end
+    end
+  end
+  field.picker_highlight = target or 1
+end
+
+function Dialog:_picker_open(field)
+  if self.closed or self.submitting then
+    return
+  end
+  local index = self:_visible_index_of_field(field)
+  if index then
+    self.active = index
+  end
+  field.picker_open = true
+  field.picker_filter = ""
+  field.picker_highlight = nil
+  field.picker_filter_editing = false
+  self:_picker_sync(field)
+  self:_render()
+end
+
+function Dialog:_picker_close(field)
+  if not field or not field.picker_open then
+    return
+  end
+  field.picker_open = false
+  field.picker_filter = ""
+  field.picker_highlight = nil
+  field.picker_entries = {}
+  field.picker_filter_line = nil
+  field.picker_highlight_line = nil
+  field.picker_filter_editing = false
+  if self.picker_editing_field == field then
+    self.picker_editing_field = nil
+  end
+  self:_render()
+end
+
+function Dialog:_picker_move(field, delta)
+  if self.closed or self.submitting or not field.picker_open then
+    return
+  end
+  self:_picker_sync(field)
+  local selectable = {}
+  for index, entry in ipairs(field.picker_entries or {}) do
+    if entry.selectable then
+      table.insert(selectable, index)
+    end
+  end
+  if #selectable == 0 then
+    return
+  end
+  local position = 1
+  for index, entry_index in ipairs(selectable) do
+    if entry_index == field.picker_highlight then
+      position = index
+      break
+    end
+  end
+  position = math.max(1, math.min(#selectable, position + delta))
+  field.picker_highlight = selectable[position]
+  self:_render()
+end
+
+function Dialog:_picker_retry(field)
+  if self.closed or self.submitting then
+    return
+  end
+  if field.picker_state == "loading" then
+    return
+  end
+  if type(field.on_retry) == "function" then
+    field.on_retry(self, field)
+  end
+end
+
+function Dialog:_picker_activate(field)
+  if self.closed or self.submitting or not field.picker_open then
+    return
+  end
+  self:_picker_sync(field)
+  local entry = (field.picker_entries or {})[field.picker_highlight or 0]
+  if not entry or not entry.selectable then
+    return
+  end
+  if entry.kind == "default" or entry.kind == "model" then
+    field.value = entry.value or ""
+    self.values[field.name] = field.value
+    field.picker_open = false
+    field.picker_filter = ""
+    field.picker_highlight = nil
+    field.picker_filter_line = nil
+    field.picker_highlight_line = nil
+    self:_render()
+  elseif entry.kind == "retry" then
+    self:_picker_retry(field)
+  end
+end
+
+function Dialog:_picker_begin_filter(field)
+  if self.closed or self.submitting or not field.picker_open or field.picker_filter_editing then
+    return
+  end
+  if not api.nvim_win_is_valid(self.win) or api.nvim_get_current_win() ~= self.win then
+    return
+  end
+  self:_picker_sync(field)
+  local line_number = field.picker_filter_line
+  if not line_number then
+    return
+  end
+  field.picker_filter_editing = true
+  field.picker_filter_original = field.picker_filter or ""
+  self.picker_editing_field = field
+  api.nvim_buf_set_option(self.buf, "modifiable", true)
+  local line = "Filter: " .. tostring(field.picker_filter or "")
+  api.nvim_buf_set_lines(self.buf, line_number - 1, line_number, false, { line })
+  api.nvim_win_set_cursor(self.win, { line_number, #line })
+  vim.cmd("startinsert!")
+end
+
+function Dialog:_finish_picker_filter(commit)
+  local field = self.picker_editing_field
+  if not field then
+    return
+  end
+  self.picker_editing_field = nil
+  field.picker_filter_editing = false
+  if commit and field.picker_filter_line and api.nvim_buf_is_valid(self.buf) then
+    local line = api.nvim_buf_get_lines(self.buf, field.picker_filter_line - 1, field.picker_filter_line, false)[1] or ""
+    local prefix = "Filter:"
+    local value = line
+    if line:sub(1, #prefix) == prefix then
+      value = line:sub(#prefix + 1)
+      if value:sub(1, 1) == " " then
+        value = value:sub(2)
+      end
+    end
+    field.picker_filter = value:gsub("^%s+", ""):gsub("%s+$", "")
+  else
+    field.picker_filter = field.picker_filter_original or ""
+  end
+  field.picker_filter_original = nil
+  field.picker_highlight = nil
+  if api.nvim_buf_is_valid(self.buf) then
+    pcall(api.nvim_buf_set_option, self.buf, "modifiable", false)
+  end
   self:_render()
 end
 
@@ -368,9 +848,11 @@ function Dialog:_activate()
   if not field then
     return
   end
-  self.active = line_number
+  self.active = self:_visible_index_of_field(field) or self.active
   if field.type == "select" then
     self:_cycle_select(field)
+  elseif field.type == "picker" then
+    self:_picker_open(field)
   elseif field.type == "text" and not field.readonly then
     self:_begin_edit(field)
   end
@@ -395,11 +877,65 @@ function Dialog:set_value(name, value)
     if matched == nil then
       return false
     end
+    local old_value = field.value
     field.value = matched
     self.values[field.name] = matched
+    if matched ~= old_value and type(field.on_change) == "function" then
+      pcall(field.on_change, matched, old_value, self)
+    end
+  elseif field.type == "picker" then
+    local chosen = nil
+    if value == nil or value == "" or value == "Agent default" then
+      chosen = ""
+    else
+      for _, option in ipairs(field.options or {}) do
+        if option.value == value or option.label == value then
+          chosen = option.value
+          break
+        end
+      end
+    end
+    if chosen == nil then
+      return false
+    end
+    field.value = chosen
+    self.values[field.name] = chosen
+    field.picker_highlight = nil
   else
     field.value = value ~= nil and tostring(value) or ""
     self.values[field.name] = field.value
+  end
+  self:_render()
+  return true
+end
+
+function Dialog:set_picker(name, spec)
+  if self.closed then
+    return false
+  end
+  local index = self:_field_index(name)
+  if not index then
+    return false
+  end
+  local field = self.fields[index]
+  if field.type ~= "picker" then
+    return false
+  end
+  spec = spec or {}
+  field.options = normalize_picker_options(spec.options or spec.models or {})
+  field.picker_state = spec.state or (#field.options > 0 and "ready" or "empty")
+  field.picker_source = spec.source ~= nil and tostring(spec.source) or ""
+  field.picker_fallback = spec.fallback == true
+  field.picker_message = spec.message ~= nil and tostring(spec.message) or ""
+  field.picker_error = spec.error
+  field.picker_retryable = spec.retryable == true
+  if spec.clear_value then
+    field.value = ""
+    self.values[name] = ""
+  end
+  field.picker_highlight = nil
+  if field.picker_open then
+    self:_picker_sync(field)
   end
   self:_render()
   return true
@@ -487,7 +1023,7 @@ function Dialog:get_values()
 end
 
 function Dialog:submit()
-  if self.closed or self.submitting then
+  if self.closed or self.submitting or open_picker_field(self) then
     return false
   end
   local values = self:get_values()
@@ -519,6 +1055,13 @@ function Dialog:close()
   end
   self.closed = true
   self.editing = nil
+  self.picker_editing_field = nil
+  for _, field in ipairs(self.fields or {}) do
+    if field.type == "picker" then
+      field.picker_filter_editing = false
+      field.picker_open = false
+    end
+  end
   if self.augroup then
     pcall(api.nvim_del_augroup_by_id, self.augroup)
   end
@@ -555,18 +1098,74 @@ local function bind_keys(dialog)
   local function map(mode, lhs, rhs)
     vim.keymap.set(mode, lhs, rhs, opts_buffer)
   end
-  map("n", "j", function() dialog:move(1) end)
-  map("n", "k", function() dialog:move(-1) end)
-  map("n", "<Down>", function() dialog:move(1) end)
-  map("n", "<Up>", function() dialog:move(-1) end)
-  map("n", "<Tab>", function() dialog:move(1) end)
-  map("n", "<S-Tab>", function() dialog:move(-1) end)
-  map("n", "<CR>", function() dialog:_activate() end)
-  map("n", "e", function() dialog:_activate() end)
-  map("n", "s", function() dialog:submit() end)
-  map("n", "<C-s>", function() dialog:submit() end)
-  map("n", "q", function() dialog:cancel() end)
-  map("n", "<Esc>", function() dialog:cancel() end)
+  local function picker_move(delta)
+    local picker = open_picker_field(dialog)
+    if picker then
+      dialog:_picker_move(picker, delta)
+    else
+      dialog:move(delta)
+    end
+  end
+  map("n", "j", function() picker_move(1) end)
+  map("n", "k", function() picker_move(-1) end)
+  map("n", "<Down>", function() picker_move(1) end)
+  map("n", "<Up>", function() picker_move(-1) end)
+  map("n", "<Tab>", function() picker_move(1) end)
+  map("n", "<S-Tab>", function() picker_move(-1) end)
+  map("n", "<CR>", function()
+    local picker = open_picker_field(dialog)
+    if picker then
+      dialog:_picker_activate(picker)
+    else
+      dialog:_activate()
+    end
+  end)
+  map("n", "e", function()
+    local picker = open_picker_field(dialog)
+    if picker then
+      dialog:_picker_activate(picker)
+    else
+      dialog:_activate()
+    end
+  end)
+  map("n", "s", function()
+    if not open_picker_field(dialog) then
+      dialog:submit()
+    end
+  end)
+  map("n", "<C-s>", function()
+    if not open_picker_field(dialog) then
+      dialog:submit()
+    end
+  end)
+  map("n", "q", function()
+    local picker = open_picker_field(dialog)
+    if picker then
+      dialog:_picker_close(picker)
+    else
+      dialog:cancel()
+    end
+  end)
+  map("n", "<Esc>", function()
+    local picker = open_picker_field(dialog)
+    if picker then
+      dialog:_picker_close(picker)
+    else
+      dialog:cancel()
+    end
+  end)
+  map("n", "r", function()
+    local picker = open_picker_field(dialog)
+    if picker then
+      dialog:_picker_retry(picker)
+    end
+  end)
+  map("n", "/", function()
+    local picker = open_picker_field(dialog)
+    if picker then
+      dialog:_picker_begin_filter(picker)
+    end
+  end)
   map("i", "<CR>", function() vim.cmd("stopinsert") end)
 end
 
@@ -600,27 +1199,48 @@ function M.open(opts)
       placeholder = spec.placeholder or "",
       readonly = spec.readonly == true,
       visible = spec.visible,
+      on_change = spec.on_change,
+      on_retry = spec.on_retry,
       options = {},
       value = spec.value,
     }
-    if type(spec.options) == "table" then
-      for _, option in ipairs(spec.options) do
-        if type(option) == "table" then
-          table.insert(field.options, {
-            label = tostring(option.label or option.value or option.name or ""),
-            value = option.value ~= nil and option.value or option.label,
-          })
-        else
-          table.insert(field.options, { label = tostring(option), value = option })
+    if field.type == "picker" then
+      field.options = normalize_picker_options(spec.options or {})
+      field.picker_state = spec.picker_state or (#field.options > 0 and "ready" or "empty")
+      field.picker_source = spec.picker_source ~= nil and tostring(spec.picker_source) or ""
+      field.picker_fallback = spec.picker_fallback == true
+      field.picker_message = spec.picker_message ~= nil and tostring(spec.picker_message) or ""
+      field.picker_error = spec.picker_error
+      field.picker_retryable = spec.picker_retryable == true
+      field.picker_open = false
+      field.picker_filter = ""
+      field.picker_highlight = nil
+      field.picker_entries = {}
+      field.picker_highlight_line = nil
+      field.picker_filter_line = nil
+      field.picker_status_line = nil
+      field.picker_filter_editing = false
+      field.value = field.value ~= nil and tostring(field.value) or ""
+    else
+      if type(spec.options) == "table" then
+        for _, option in ipairs(spec.options) do
+          if type(option) == "table" then
+            table.insert(field.options, {
+              label = tostring(option.label or option.value or option.name or ""),
+              value = option.value ~= nil and option.value or option.label,
+            })
+          else
+            table.insert(field.options, { label = tostring(option), value = option })
+          end
         end
       end
-    end
-    if field.type == "select" then
-      if field.value == nil and #field.options > 0 then
-        field.value = field.options[1].value
+      if field.type == "select" then
+        if field.value == nil and #field.options > 0 then
+          field.value = field.options[1].value
+        end
+      else
+        field.value = field.value ~= nil and tostring(field.value) or ""
       end
-    else
-      field.value = field.value ~= nil and tostring(field.value) or ""
     end
     table.insert(dialog.fields, field)
     dialog.values[field.name] = field.value
@@ -677,8 +1297,13 @@ function M.open(opts)
     group = group,
     buffer = dialog.buf,
     callback = function()
-      if dialog.editing and not dialog.closed then
+      if dialog.closed then
+        return
+      end
+      if dialog.editing then
         dialog:_finish_edit(true)
+      elseif dialog.picker_editing_field then
+        dialog:_finish_picker_filter(true)
       end
     end,
   })
