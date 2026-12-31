@@ -1,0 +1,6 @@
+#!/bin/sh
+# hnvim - launch Neovim with the opt-in Herdr workspace (HERDR_NVIM=1).
+set -eu
+
+export HERDR_NVIM=1
+exec "${HNVIM_NVIM:-nvim}" "$@"

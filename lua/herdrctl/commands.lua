@@ -1,0 +1,39 @@
+local M = {}
+
+local function command_exists(name)
+  return vim.fn.exists(":" .. name) == 2
+end
+
+local function normalize_arg(arg)
+  if type(arg) ~= "string" or arg == "" then
+    return vim.fn.getcwd()
+  end
+  local expanded = vim.fn.fnamemodify(arg, ":p")
+  if #expanded > 1 then
+    expanded = expanded:gsub("/+$", "")
+  end
+  return expanded
+end
+
+function M.register()
+  if not command_exists("Herdr") then
+    vim.api.nvim_create_user_command("Herdr", function(cmd)
+      local path = normalize_arg(cmd and cmd.args or nil)
+      require("herdrctl.ui.workspace").open({ path = path })
+    end, {
+      nargs = "?",
+      complete = "dir",
+      desc = "Open the Herdr workspace tabpage",
+    })
+  end
+  if not command_exists("HerdrClose") then
+    vim.api.nvim_create_user_command("HerdrClose", function()
+      require("herdrctl.ui.workspace").close()
+    end, {
+      nargs = 0,
+      desc = "Close the Herdr workspace and restore the editor",
+    })
+  end
+end
+
+return M

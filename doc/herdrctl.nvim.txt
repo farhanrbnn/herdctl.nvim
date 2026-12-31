@@ -1,0 +1,259 @@
+*herdrctl.nvim.txt*      Herdr workspace for Neovim      *herdrctl.nvim* *herdrctl*
+
+================================================================================
+CONTENTS                                                   *herdrctl-contents*
+
+  1. Introduction .......................... |herdrctl-intro|
+  2. Requirements .......................... |herdrctl-requirements|
+  3. Setup and activation .................. |herdrctl-setup|
+  4. Commands .............................. |herdrctl-commands|
+  5. Workspace layout ...................... |herdrctl-layout|
+  6. Explorer .............................. |herdrctl-explorer|
+  7. Dialogs ............................... |herdrctl-dialogs|
+  8. Terminal tabs ......................... |herdrctl-terminals|
+  9. Status and health ..................... |herdrctl-health|
+ 10. Configuration ......................... |herdrctl-config|
+ 11. Backend service contract .............. |herdrctl-backend|
+ 12. Tests ................................. |herdrctl-tests|
+
+================================================================================
+1. INTRODUCTION                                             *herdrctl-intro*
+
+herdrctl.nvim brings Herdr workspaces into Neovim using native windows,
+buffers, floating dialogs, terminal buffers, and async callbacks.
+
+Ordinary `nvim` startup remains an editor-only session: it makes no Herdr or
+`hc` calls and does not alter existing LazyVim or OpenCode mappings. Opt in
+with the `hnvim` launcher (sets `HERDR_NVIM=1`) or invoke `:Herdr` explicitly.
+
+The workspace is a single dedicated tabpage with an explorer on the left and a
+terminal tab bar and terminal area on the right. It supports local and SSH
+machines, project registration, manager launch/reconnect, worker discovery,
+and persistent terminal attachment.
+
+================================================================================
+2. REQUIREMENTS                                         *herdrctl-requirements*
+
+- Neovim >= 0.10 (tested on 0.12)
+- lazy.nvim / LazyVim (or manual runtimepath loading)
+- herdrctl backend services in `lua/herdrctl/services/` and
+  `lua/herdrctl/core/`
+- `hc` on `PATH` when workspace data loads
+
+================================================================================
+3. SETUP AND ACTIVATION                                     *herdrctl-setup*
+
+Using lazy.nvim / LazyVim, add a spec like `examples/lazyvim.lua`: >
+
+  return {
+    {
+      dir = vim.fn.expand("~/path/to/herdr-neovim"),
+      name = "herdrctl",
+      lazy = false,
+      opts = {},
+      config = function(_, opts)
+        require("herdrctl").setup(opts)
+      end,
+    },
+  }
+<
+`setup(opts)` merges options, registers |:Herdr| and |:HerdrClose|, and
+installs the opt-in auto-open hook. It performs no Herdr calls and creates no
+global mappings.
+
+`hnvim` sets `HERDR_NVIM=1` and execs Neovim with the forwarded arguments.
+Use `HNVIM_NVIM` to select another Neovim binary. When `HERDR_NVIM=1` is
+present during setup, the workspace opens automatically after startup using
+the requested directory/file argument (or the current directory). `:Herdr`
+works in any Neovim session as an explicit opt-in.
+
+`auto_open = false` disables the environment auto-open; `auto_open = true`
+enables it regardless of the environment.
+
+================================================================================
+4. COMMANDS                                               *herdrctl-commands*
+
+                                                                    *:Herdr*
+:Herdr [path]   Open the workspace tabpage for [path], or focus the existing
+                workspace tabpage. Without [path], uses the current working
+                directory. A matching registered project is selected; an
+                unmatched path is shown as unregistered and the Register
+                project dialog is prefilled with it.
+
+                                                               *:HerdrClose*
+:HerdrClose     Close the workspace tabpage and restore the editor tabpage,
+                window layout, buffers, cursor positions, and mappings. Local
+                terminal attachment buffers are deleted and persistent
+                services are notified with `sessions.detach` when available.
+                No kill/close call is sent to persistent Herdr sessions.
+
+================================================================================
+5. WORKSPACE LAYOUT                                        *herdrctl-layout*
+
+The workspace is one tabpage containing:
+
+- Left: explorer scratch buffer (fixed width, no line numbers).
+- Right top: one-line terminal tab bar (fixed height).
+- Right bottom: active terminal buffer or placeholder.
+
+The workspace tabpage is a singleton. `:Herdr` focuses it if already open.
+Closing it leaves the original editor tabs and windows untouched.
+
+================================================================================
+6. EXPLORER                                               *herdrctl-explorer*
+
+The explorer lists:
+
+- Machines with kind, SSH target, and connection status/state.
+- Projects registered on the selected machine, with paths.
+- Agents for the selected project: kind badge, name, model, status, and role.
+  Managers are discovered from role-labelled persistent sessions; workers are
+  discovered through backend worker discovery.
+- Open terminal tabs with an active `*` marker.
+- Discovered persistent sessions; activating one attaches its terminal.
+- A status footer (`Status: ...`) and last error block
+  (`Error [kind]: message`, plus optional `Hint:` and `Run:` lines).
+
+Agent statuses are normalized for display: `done`/`completed` become
+`complete`; `blocked` becomes `needs approval`; `working`, `idle`, and other
+backend values are shown alongside the resulting status.
+
+All explorer mappings are buffer-local:
+
+  Key          Action
+  -----------  ---------------------------------------------------------------
+  <CR>         Activate item under cursor or action row
+  A            Open Add machine dialog
+  a            Open Register project dialog
+  m            Open Manager setup dialog
+  t            Create and attach a new shell terminal tab
+  x            Close active terminal tab (detach only)
+  <Tab>        Next terminal tab
+  <S-Tab>      Previous terminal tab
+  <C-l>        Focus terminal area
+  r            Refresh machines, projects, sessions, and workers
+  ?            Open key help dialog
+  q            Close workspace
+
+Tab bar mappings: <CR> activates the tab/action under cursor, <Tab>/<S-Tab>
+switch tabs, <C-h> focuses explorer, <C-l> focuses terminal, t creates a new
+shell tab, x closes active tab, q closes workspace.
+
+Terminal buffer normal-mode mappings (reach normal mode with Neovim's native
+<C-\><C-n>): <Tab>/<S-Tab> switch terminal tabs; <C-h> focuses explorer.
+
+================================================================================
+7. DIALOGS                                                 *herdrctl-dialogs*
+
+Dialogs are floating form windows. Buffer-local keys: j/k, arrows, and
+<Tab>/<S-Tab> move between fields/action row; <CR> or e edits a text field or
+cycles a select field; <CR> on the action row chooses Save/Cancel; s or <C-s>
+submits; q/<Esc> in normal dialog mode cancels. While editing a text field,
+<CR> or <Esc> ends editing and commits the field value.
+
+- Add machine (A): label, kind (local/ssh), SSH target. Calls `machines.add`.
+  Validation errors and backend errors (including interactive SSH errors with
+  Hint/Run lines) keep the dialog open with values intact.
+- Register project (a): name, path, machine. Prefilled from the requested or
+  unregistered path. Calls `projects.add`; duplicate/path errors are shown
+  inline and in the explorer without closing the dialog. Success selects the
+  new project and loads its workers.
+- Manager setup (m): calls `agents.detect` for the current machine, shows
+  installed agents and model, calls `projects.launch_manager`, and opens or
+  focuses the manager terminal. Existing managers reconnect instead of
+  duplicating. Detection errors and empty agent lists are displayed inline.
+- Help (?): key reference and persistence reminder.
+
+================================================================================
+8. TERMINAL TABS                                         *herdrctl-terminals*
+
+New shell tabs call `sessions.create` and then `sessions.attach_info` to obtain
+the attach command. The command runs in a native Neovim terminal buffer.
+Selecting an agent or session attaches its terminal, or focuses the existing
+tab if already attached. Agent and session rows are matched by terminal
+session id, so duplicate tabs are not created.
+
+Closing a tab deletes the local terminal buffer and calls `sessions.detach`
+best-effort when available. Closing the workspace or quitting Neovim does not
+kill persistent Herdr sessions; they remain discoverable in the Sessions list
+and can be reattached after reopening. A process that exits stays visible as
+an `[exited]` tab and can be closed normally.
+
+================================================================================
+9. STATUS AND HEALTH                                        *herdrctl-health*
+
+The explorer status footer shows loading indicators, info/success messages,
+and error details. Errors also call `vim.notify` at ERROR level unless
+`notify_errors = false`. Errors never close the workspace; r refreshes and can
+recover from a failed load.
+
+                                                          *:checkhealth herdrctl*
+`:checkhealth herdrctl` runs `require("herdrctl.health").check()` and reports
+the Neovim version, opt-in activation state, `hc` availability on PATH,
+backend service availability/method surface, and workspace open state. The
+health check is read-only and does not launch processes or `hc`.
+
+================================================================================
+10. CONFIGURATION                                          *herdrctl-config*
+
+`require("herdrctl").setup(opts)` accepts:
+
+  auto_open               nil = follow HERDR_NVIM=1; boolean overrides
+  explorer_width          40 (clamped to keep terminal area usable)
+  notify_errors           true
+  auto_insert_terminal    true: enter terminal mode when focusing a tab
+  services                injection table for mocked/alternate services
+  keys                    deep-merged buffer-local key tables:
+                          explorer, tabbar, terminal
+
+`services` shape: `{ machines = ..., projects = ..., agents = ..., sessions = ... }`.
+
+================================================================================
+11. BACKEND SERVICE CONTRACT                               *herdrctl-backend*
+
+Services return JSON-like Lua tables and use callback(err, result):
+success is `cb(nil, result)`; failure is `cb(err, nil)` with an error table
+containing at least string `kind` and `message` (optional `hint`,
+`interactive`, `interactive_command`, `field`, ...). Expected failures never
+throw.
+
+Surface:
+
+  machines.list({}, cb) -> { machines }
+  machines.add({ label, kind = "local"|"ssh", target? }, cb) -> machine
+  machines.status({ id? }, cb) -> machine_status
+  agents.detect({ machine_id? }, cb) -> { agents }
+  projects.list({ machine_id? }, cb) -> { projects }
+  projects.add({ name, path, machine_id }, cb) -> project
+  projects.launch_manager({ project_id, agent_kind?, model? }, cb)
+    -> { manager, launched, reconnected }
+  projects.workers({ project_id }, cb) -> { workers }
+  sessions.list({ machine_id? }, cb) -> { sessions }
+  sessions.create({ machine_id?, cwd?, title? }, cb) -> session
+  sessions.attach_info({ id }, cb) -> { session, attach }
+  sessions.close({ id }, cb) -> result
+  sessions.detach({ id }, cb) -> result
+
+`close` and `detach` must never kill a persistent Herdr terminal. Default
+implementation modules live in `lua/herdrctl/services/`; tests inject mock
+services through `setup({ services = ... })`.
+
+================================================================================
+12. TESTS                                                  *herdrctl-tests*
+
+Headless frontend tests: >
+
+  nvim --headless -u NONE -l tests/frontend/run.lua
+<
+Lua syntax check: >
+
+  find lua tests/frontend -name '*.lua' -print0 | xargs -0 -n1 luajit -bl >/dev/null
+<
+Launcher shell syntax check: >
+
+  sh -n bin/hnvim
+<
+Tests use mocked backend services and temporary files/terminals; they do not
+start Herdr services or call the real `hc`.
+
+vim:tw=78:ts=8:sw=2:et:ft=help:norl:
