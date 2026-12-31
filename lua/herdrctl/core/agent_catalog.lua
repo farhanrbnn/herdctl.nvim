@@ -5,7 +5,10 @@ local M = {}
 local RAW_DEFAULTS = {
   { id = "codex", kind = "codex", name = "Codex", command = "codex", args = { "--no-daemon" }, model_args = { "--model", "{model}" }, prompt_args = { "{prompt}" } },
   { id = "claude", kind = "claude", name = "Claude Code", command = "claude", args = {}, model_args = { "--model", "{model}" }, prompt_args = { "{prompt}" } },
-  { id = "opencode", kind = "opencode", name = "OpenCode", command = "opencode", args = {}, model_args = { "--model", "{model}" }, prompt_args = { "--prompt", "{prompt}" } },
+  -- OpenCode root help lists --prompt but not --model (unverified, not proven
+  -- rejection); `opencode mini --help` lists both --model and --prompt and is
+  -- the persistent minimal interface.
+  { id = "opencode", kind = "opencode", name = "OpenCode", command = "opencode", args = {}, model_args = { "--model", "{model}" }, prompt_args = { "--prompt", "{prompt}" }, model_subcommand = "mini" },
   { id = "gemini", kind = "gemini", name = "Gemini CLI", command = "gemini", args = {}, model_args = { "--model", "{model}" }, prompt_args = { "--prompt-interactive", "{prompt}" } },
   { id = "agy", kind = "agy", name = "Antigravity", command = "agy", args = {}, model_args = { "--model", "{model}" }, prompt_args = { "--prompt-interactive", "{prompt}" } },
   { id = "aider", kind = "aider", name = "Aider", command = "aider", args = {}, model_args = { "--model", "{model}" }, prompt_args = false },
@@ -33,7 +36,7 @@ local function has_prompt_placeholder(list)
   return false
 end
 
-local function default_prompt_args(id, kind, command)
+local function matching_default(id, kind, command)
   local basename = type(command) == "string" and (command:match("([^/]+)$") or command) or ""
   local lowered_basename = basename:lower()
   local lowered_id = type(id) == "string" and id:lower() or ""
@@ -42,10 +45,26 @@ local function default_prompt_args(id, kind, command)
     if def.command == lowered_basename
       and (lowered_id == def.id or lowered_id == def.kind or lowered_kind == def.id or lowered_kind == def.kind)
     then
-      return vim.deepcopy(def.prompt_args)
+      return def
     end
   end
+  return nil
+end
+
+local function default_prompt_args(id, kind, command)
+  local def = matching_default(id, kind, command)
+  if def then
+    return vim.deepcopy(def.prompt_args)
+  end
   return false
+end
+
+local function default_model_subcommand(id, kind, command)
+  local def = matching_default(id, kind, command)
+  if def then
+    return def.model_subcommand
+  end
+  return nil
 end
 
 local function normalize_prompt_args(item, id, kind, command)
@@ -108,6 +127,7 @@ function M.normalize_candidates(list)
       args = copy_string_list(item.args),
       model_args = model_args,
       prompt_args = prompt_args,
+      model_subcommand = default_model_subcommand(id, kind, command),
     }
     if type(item.models) == "table" then
       candidate.models = vim.deepcopy(item.models)
@@ -174,16 +194,34 @@ function M.supports_prompt(candidate)
     and has_prompt_placeholder(candidate.prompt_args)
 end
 
+local function list_contains(list, needle)
+  for _, value in ipairs(list) do
+    if value == needle then
+      return true
+    end
+  end
+  return false
+end
+
 function M.build_argv(candidate, model, prompt)
   local argv = {}
   if type(candidate) ~= "table" then
     return argv
   end
   argv[#argv + 1] = candidate.command or candidate.executable or candidate.id
+  local args = {}
   for _, arg in ipairs(candidate.args or {}) do
-    argv[#argv + 1] = tostring(arg)
+    args[#args + 1] = tostring(arg)
   end
-  if type(model) == "string" and model ~= "" and candidate.model_args ~= false then
+  local has_model = type(model) == "string" and model ~= "" and candidate.model_args ~= false
+  local subcommand = candidate.model_subcommand
+  if has_model and type(subcommand) == "string" and subcommand ~= "" and not list_contains(args, subcommand) then
+    table.insert(args, 1, subcommand)
+  end
+  for _, arg in ipairs(args) do
+    argv[#argv + 1] = arg
+  end
+  if has_model then
     for _, arg in ipairs(candidate.model_args or {}) do
       argv[#argv + 1] = replace_literal(tostring(arg), "{model}", model)
     end

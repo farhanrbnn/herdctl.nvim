@@ -839,7 +839,7 @@ t.test("agent catalog builds verified interactive prompt argv for default agents
   local cases = {
     { id = "codex", prefix = { "codex", "--no-daemon" }, prompt = { "PROMPT" } },
     { id = "claude", prefix = { "claude" }, prompt = { "PROMPT" } },
-    { id = "opencode", prefix = { "opencode" }, prompt = { "--prompt", "PROMPT" } },
+    { id = "opencode", prefix = { "opencode", "mini" }, prompt = { "--prompt", "PROMPT" } },
     { id = "gemini", prefix = { "gemini" }, prompt = { "--prompt-interactive", "PROMPT" } },
     { id = "agy", prefix = { "agy" }, prompt = { "--prompt-interactive", "PROMPT" } },
   }
@@ -866,11 +866,18 @@ t.test("agent catalog builds verified interactive prompt argv for default agents
 end)
 
 t.test("agent catalog leaves argv unchanged when no prompt is supplied", function()
-  local codex = Catalog.find(Catalog.copy_defaults(), "codex")
+  local candidates = Catalog.copy_defaults()
+  local codex = Catalog.find(candidates, "codex")
   t.assert_eq(Catalog.build_argv(codex), { "codex", "--no-daemon" })
   t.assert_eq(Catalog.build_argv(codex, "gpt-5"), { "codex", "--no-daemon", "--model", "gpt-5" })
   t.assert_eq(Catalog.build_argv(codex, "gpt-5", ""), { "codex", "--no-daemon", "--model", "gpt-5" })
   t.assert_eq(Catalog.build_argv(codex, nil, nil), { "codex", "--no-daemon" })
+
+  local opencode = Catalog.find(candidates, "opencode")
+  t.assert_eq(Catalog.build_argv(opencode), { "opencode" })
+  t.assert_eq(Catalog.build_argv(opencode, nil, "workflow prompt"), { "opencode", "--prompt", "workflow prompt" })
+  t.assert_eq(Catalog.build_argv(opencode, "", "workflow prompt"), { "opencode", "--prompt", "workflow prompt" })
+  t.assert_eq(Catalog.build_argv(opencode, "provider/model"), { "opencode", "mini", "--model", "provider/model" })
 end)
 
 t.test("agent catalog substitutes model and prompt placeholders literally", function()
@@ -880,7 +887,59 @@ t.test("agent catalog substitutes model and prompt placeholders literally", func
   t.assert_eq(Catalog.build_argv(codex, model, prompt), { "codex", "--no-daemon", "--model", model, prompt })
   local opencode = Catalog.find(Catalog.copy_defaults(), "opencode")
   t.assert_eq(Catalog.build_argv(opencode, model, prompt), {
-    "opencode", "--model", model, "--prompt", prompt,
+    "opencode", "mini", "--model", model, "--prompt", prompt,
+  })
+end)
+
+t.test("agent catalog uses opencode mini for explicit models while preserving custom args", function()
+  local candidates = Catalog.copy_defaults()
+  local opencode = Catalog.find(candidates, "opencode")
+  t.assert_eq(Catalog.build_argv(opencode, "provider/model", "workflow prompt"), {
+    "opencode", "mini", "--model", "provider/model", "--prompt", "workflow prompt",
+  })
+  t.assert_eq(Catalog.build_argv(opencode, nil, "workflow prompt"), {
+    "opencode", "--prompt", "workflow prompt",
+  })
+
+  local custom_args, err = Catalog.normalize_candidates({
+    { id = "opencode", command = "opencode", args = { "--standalone", "--agent", "build" } },
+  })
+  t.assert_nil(err)
+  t.assert_eq(Catalog.build_argv(custom_args[1], "provider/model", "workflow prompt"), {
+    "opencode", "mini", "--standalone", "--agent", "build", "--model", "provider/model", "--prompt", "workflow prompt",
+  })
+  t.assert_eq(Catalog.build_argv(custom_args[1], nil, "workflow prompt"), {
+    "opencode", "--standalone", "--agent", "build", "--prompt", "workflow prompt",
+  })
+
+  local already_mini, err2 = Catalog.normalize_candidates({
+    { id = "opencode", command = "opencode", args = { "mini", "--standalone" } },
+  })
+  t.assert_nil(err2)
+  t.assert_eq(Catalog.build_argv(already_mini[1], "provider/model", "workflow prompt"), {
+    "opencode", "mini", "--standalone", "--model", "provider/model", "--prompt", "workflow prompt",
+  })
+
+  local mid_args_mini, err3 = Catalog.normalize_candidates({
+    { id = "opencode", command = "opencode", args = { "--standalone", "mini", "--agent", "build" } },
+  })
+  t.assert_nil(err3)
+  t.assert_eq(Catalog.build_argv(mid_args_mini[1], "provider/model", "workflow prompt"), {
+    "opencode", "--standalone", "mini", "--agent", "build", "--model", "provider/model", "--prompt", "workflow prompt",
+  })
+
+  -- Other built-in agents keep their verified interactive argv.
+  t.assert_eq(Catalog.build_argv(Catalog.find(candidates, "codex"), "gpt", "prompt"), {
+    "codex", "--no-daemon", "--model", "gpt", "prompt",
+  })
+  t.assert_eq(Catalog.build_argv(Catalog.find(candidates, "claude"), "claude-sonnet", "prompt"), {
+    "claude", "--model", "claude-sonnet", "prompt",
+  })
+  t.assert_eq(Catalog.build_argv(Catalog.find(candidates, "gemini"), "gemini-pro", "prompt"), {
+    "gemini", "--model", "gemini-pro", "--prompt-interactive", "prompt",
+  })
+  t.assert_eq(Catalog.build_argv(Catalog.find(candidates, "agy"), "agy-1", "prompt"), {
+    "agy", "--model", "agy-1", "--prompt-interactive", "prompt",
   })
 end)
 
@@ -920,6 +979,9 @@ t.test("agent catalog supports configured prompt_args and disables unsupported c
   local configured_opencode = Catalog.find(normalized, "opencode")
   t.assert_true(Catalog.supports_prompt(configured_opencode))
   t.assert_eq(Catalog.build_argv(configured_opencode, nil, "hi"), { "/opt/agents/opencode", "--prompt", "hi" })
+  t.assert_eq(Catalog.build_argv(configured_opencode, "vendor/model", "hi"), {
+    "/opt/agents/opencode", "mini", "--model", "vendor/model", "--prompt", "hi",
+  })
 
   local disabled = Catalog.find(normalized, "disabled-codex")
   t.assert_eq(Catalog.supports_prompt(disabled), false)

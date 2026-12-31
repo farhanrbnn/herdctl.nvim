@@ -636,7 +636,7 @@ t.test("projects.launch_manager launches remote projects with --on and detected 
   t.assert_eq(count_calls(fake, "send"), 0)
 end)
 
-t.test("projects.launch_manager injects workflow through the opencode --prompt interface", function()
+t.test("projects.launch_manager injects workflow through the verified opencode mini interface", function()
   local fake, _, projects = setup({
     ls_manager = { hidden_finished = 0, machines = {}, terminals = {} },
     run = {
@@ -667,15 +667,261 @@ t.test("projects.launch_manager injects workflow through the opencode --prompt i
   local dash_idx = arg_index(run_call, "--")
   t.assert_true(dash_idx ~= nil)
   t.assert_eq(run_call[dash_idx + 1], "opencode")
-  t.assert_eq(run_call[dash_idx + 2], "--model")
-  t.assert_eq(run_call[dash_idx + 3], "vendor/model%1%s")
-  t.assert_eq(run_call[dash_idx + 4], "--prompt")
+  t.assert_eq(run_call[dash_idx + 2], "mini")
+  t.assert_eq(run_call[dash_idx + 3], "--model")
+  t.assert_eq(run_call[dash_idx + 4], "vendor/model%1%s")
+  t.assert_eq(run_call[dash_idx + 5], "--prompt")
   local _, workflow = t.call(projects.worker_workflow, { project_id = project.id })
-  t.assert_eq(run_call[dash_idx + 5], workflow.text)
-  t.assert_eq(#run_call, dash_idx + 5)
+  t.assert_eq(run_call[dash_idx + 6], workflow.text)
+  t.assert_eq(#run_call, dash_idx + 6)
+  local mini_count = 0
+  for index = dash_idx + 1, #run_call do
+    if run_call[index] == "mini" then
+      mini_count = mini_count + 1
+    end
+  end
+  t.assert_eq(mini_count, 1)
   t.assert_eq(count_calls(fake, "send"), 0)
   t.assert_eq(count_calls(fake, "kill"), 0)
   t.assert_eq(count_calls(fake, "rm"), 0)
+end)
+
+t.test("projects.launch_manager uses root opencode prompt form without a model", function()
+  local fake, _, projects = setup({
+    ls_manager = { hidden_finished = 0, machines = {}, terminals = {} },
+    run = {
+      address = "t45",
+      state = "live",
+      status = "idle",
+      cwd = "/tmp/project",
+    },
+  }, { bin = { "opencode" } })
+  local alpha = make_project_dir(fake, "alpha")
+  local project = add_project(projects, "Alpha", alpha)
+  fake:clear_log()
+
+  local err, result = t.call(projects.launch_manager, {
+    project_id = project.id,
+    agent_kind = "opencode",
+  }, { expect_async = true })
+  t.assert_nil(err)
+  t.assert_eq(result.launched, true)
+  local run_call
+  for _, call in ipairs(fake:calls()) do
+    if call[1] == "run" then
+      run_call = call
+    end
+  end
+  t.assert_true(run_call ~= nil)
+  local dash_idx = arg_index(run_call, "--")
+  t.assert_true(dash_idx ~= nil)
+  t.assert_eq(run_call[dash_idx + 1], "opencode")
+  t.assert_eq(run_call[dash_idx + 2], "--prompt")
+  local _, workflow = t.call(projects.worker_workflow, { project_id = project.id })
+  t.assert_eq(run_call[dash_idx + 3], workflow.text)
+  t.assert_eq(#run_call, dash_idx + 3)
+  local ok_pairs, missing = has_arg_pairs(run_call, {
+    { "--cwd", alpha },
+    { "--label", "herdr.project=" .. project.id },
+    { "--label", "herdr.role=manager" },
+    { "--label", "herdr.agent=opencode" },
+  })
+  t.assert_true(ok_pairs, "no-model opencode launch args missing " .. tostring(missing))
+  t.assert_eq(count_calls(fake, "send"), 0)
+  t.assert_eq(count_calls(fake, "kill"), 0)
+  t.assert_eq(count_calls(fake, "rm"), 0)
+end)
+
+t.test("projects.launch_manager preserves configured opencode custom args without duplicate mini", function()
+  local fake, bin, projects = setup({
+    ls_manager = { hidden_finished = 0, machines = {}, terminals = {} },
+    run = {
+      address = "t46",
+      state = "live",
+      status = "idle",
+      cwd = "/tmp/project",
+    },
+  }, { bin = { "opencode" } })
+  t.configure(fake, {
+    agents = {
+      path = bin,
+      candidates = {
+        {
+          id = "opencode",
+          kind = "opencode",
+          command = "opencode",
+          args = { "mini", "--standalone", "--agent", "build" },
+        },
+      },
+    },
+  })
+  projects = require("herdrctl.services.projects")
+  local alpha = make_project_dir(fake, "alpha")
+  local project = add_project(projects, "Alpha", alpha)
+  fake:clear_log()
+
+  local err, result = t.call(projects.launch_manager, {
+    project_id = project.id,
+    agent_kind = "opencode",
+    model = "custom/model",
+  }, { expect_async = true })
+  t.assert_nil(err)
+  t.assert_eq(result.launched, true)
+  local run_call
+  for _, call in ipairs(fake:calls()) do
+    if call[1] == "run" then
+      run_call = call
+    end
+  end
+  t.assert_true(run_call ~= nil)
+  local dash_idx = arg_index(run_call, "--")
+  t.assert_true(dash_idx ~= nil)
+  local expected_agent_prefix = {
+    "opencode", "mini", "--standalone", "--agent", "build",
+    "--model", "custom/model", "--prompt",
+  }
+  for offset, value in ipairs(expected_agent_prefix) do
+    t.assert_eq(run_call[dash_idx + offset], value)
+  end
+  local _, workflow = t.call(projects.worker_workflow, { project_id = project.id })
+  t.assert_eq(run_call[dash_idx + #expected_agent_prefix + 1], workflow.text)
+  t.assert_eq(#run_call, dash_idx + #expected_agent_prefix + 1)
+  local mini_count = 0
+  for index = dash_idx + 1, #run_call do
+    if run_call[index] == "mini" then
+      mini_count = mini_count + 1
+    end
+  end
+  t.assert_eq(mini_count, 1)
+  t.assert_eq(count_calls(fake, "send"), 0)
+  t.assert_eq(count_calls(fake, "kill"), 0)
+  t.assert_eq(count_calls(fake, "rm"), 0)
+
+  -- Without an explicit mini arg, fresh launch inserts mini before configured args.
+  t.configure(fake, {
+    agents = {
+      path = bin,
+      candidates = {
+        {
+          id = "opencode",
+          kind = "opencode",
+          command = "opencode",
+          args = { "--standalone", "--agent", "build" },
+        },
+      },
+    },
+  })
+  projects = require("herdrctl.services.projects")
+  local beta = make_project_dir(fake, "beta")
+  local project2 = add_project(projects, "Beta", beta)
+  fake:clear_log()
+  local err2, result2 = t.call(projects.launch_manager, {
+    project_id = project2.id,
+    agent_kind = "opencode",
+    model = "custom/model2",
+  }, { expect_async = true })
+  t.assert_nil(err2)
+  t.assert_eq(result2.launched, true)
+  local run_call2
+  for _, call in ipairs(fake:calls()) do
+    if call[1] == "run" then
+      run_call2 = call
+    end
+  end
+  t.assert_true(run_call2 ~= nil)
+  local dash_idx2 = arg_index(run_call2, "--")
+  t.assert_true(dash_idx2 ~= nil)
+  local expected_agent_prefix2 = {
+    "opencode", "mini", "--standalone", "--agent", "build",
+    "--model", "custom/model2", "--prompt",
+  }
+  for offset, value in ipairs(expected_agent_prefix2) do
+    t.assert_eq(run_call2[dash_idx2 + offset], value)
+  end
+  local _, workflow2 = t.call(projects.worker_workflow, { project_id = project2.id })
+  t.assert_eq(run_call2[dash_idx2 + #expected_agent_prefix2 + 1], workflow2.text)
+  t.assert_eq(#run_call2, dash_idx2 + #expected_agent_prefix2 + 1)
+  t.assert_eq(count_calls(fake, "send"), 0)
+  t.assert_eq(count_calls(fake, "kill"), 0)
+  t.assert_eq(count_calls(fake, "rm"), 0)
+end)
+
+t.test("projects.launch_manager launches remote opencode with model using verified mini argv", function()
+  local detection = t.b64("opencode\t/usr/bin/opencode\n")
+  local fake, _, projects = setup({
+    exec = {
+      code = 0,
+      stdout = detection,
+      stderr = t.b64(""),
+      ms = 10,
+      signal = vim.NIL,
+      timed_out = false,
+      truncated = false,
+    },
+    ls_manager = { hidden_finished = 0, machines = {}, terminals = {} },
+    run = {
+      address = "prod/t9",
+      state = "live",
+      status = "idle",
+      cwd = "/srv/app",
+    },
+  })
+  local err, project = t.call(projects.add, {
+    name = "Remote OpenCode",
+    path = "/srv/app",
+    machine_id = "prod",
+  })
+  t.assert_nil(err)
+  fake:clear_log()
+
+  local launch_err, result = t.call(projects.launch_manager, {
+    project_id = project.id,
+    agent_kind = "opencode",
+    model = "provider/model%1",
+  })
+  t.assert_nil(launch_err)
+  t.assert_eq(result.launched, true)
+  t.assert_eq(result.reconnected, false)
+  t.assert_eq(result.manager.address, "prod/t9")
+  t.assert_eq(result.manager.machine_id, "prod")
+
+  local run_call
+  for _, call in ipairs(fake:calls()) do
+    if call[1] == "run" then
+      run_call = call
+    end
+  end
+  t.assert_true(run_call ~= nil)
+  local ok_pairs, missing = has_arg_pairs(run_call, {
+    { "--on", "prod" },
+    { "--cwd", "/srv/app" },
+    { "--label", "herdr.project=" .. project.id },
+    { "--label", "herdr.role=manager" },
+    { "--label", "herdr.agent=opencode" },
+    { "--label", "herdr.model=provider/model%1" },
+  })
+  t.assert_true(ok_pairs, "remote opencode run args missing " .. tostring(missing))
+  local dash_idx = arg_index(run_call, "--")
+  t.assert_true(dash_idx ~= nil)
+  t.assert_eq(run_call[dash_idx + 1], "opencode")
+  t.assert_eq(run_call[dash_idx + 2], "mini")
+  t.assert_eq(run_call[dash_idx + 3], "--model")
+  t.assert_eq(run_call[dash_idx + 4], "provider/model%1")
+  t.assert_eq(run_call[dash_idx + 5], "--prompt")
+  local _, workflow = t.call(projects.worker_workflow, { project_id = project.id })
+  t.assert_eq(run_call[dash_idx + 6], workflow.text)
+  t.assert_eq(#run_call, dash_idx + 6)
+  t.assert_contains(workflow.text, "--on 'prod'")
+  t.assert_contains(workflow.text, "'/srv/.herdr-worktrees/" .. project.id .. "/backend'")
+  local mini_count = 0
+  for index = dash_idx + 1, #run_call do
+    if run_call[index] == "mini" then
+      mini_count = mini_count + 1
+    end
+  end
+  t.assert_eq(mini_count, 1)
+  t.assert_eq(count_calls(fake, "run"), 1)
+  t.assert_eq(count_calls(fake, "send"), 0)
 end)
 
 t.test("projects.launch_manager leaves unsupported clients without a startup prompt", function()
@@ -831,6 +1077,14 @@ t.test("projects.worker_workflow returns project-specific safe text and validate
     "codex",
     "claude",
     "opencode",
+    "opencode --help",
+    "opencode mini --help",
+    "a flag missing from help is unverified, not a proven rejection",
+    "opencode --prompt <PROMPT>",
+    "opencode mini --model <MODEL> --prompt <PROMPT>",
+    "do not duplicate `mini` when args already include it",
+    "opencode --prompt '<PROMPT>'",
+    "opencode mini --model '<MODEL>' --prompt '<PROMPT>'",
     "--prompt '<PROMPT>'",
     "gemini",
     "agy",
@@ -857,6 +1111,10 @@ t.test("projects.worker_workflow returns project-specific safe text and validate
     "assignment template must allow normal foreground child processes such as checks and hc reporting")
   t.assert_true(text:find("Do not spawn subagents or child processes", 1, true) == nil,
     "assignment template must not prohibit all child processes")
+  t.assert_true(text:find("opencode [--model '<MODEL>'] --prompt '<PROMPT>'", 1, true) == nil,
+    "workflow must not recommend unverified root opencode --model argv")
+  t.assert_true(text:find("opencode --model", 1, true) == nil,
+    "workflow must keep opencode --model paired with the verified mini subcommand")
 
   local bad_input, bad_result = t.call(projects.worker_workflow, "not-a-table", { expect_async = true })
   t.assert_true(bad_result == nil)
