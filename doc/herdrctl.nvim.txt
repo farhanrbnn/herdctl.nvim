@@ -241,7 +241,8 @@ occupy the width they collapse to the Actions menu fallback.)
 Data refreshes on open, machine/project selection, actions, and `r`
 (including worker roles, agents, models and statuses); no background agent/
 status polling runs. Only the lightweight Inbox summary refreshes via
-inbox_refresh_ms while the workspace is active and stops on close/tab close.
+inbox_refresh_ms while the workspace tab is active; it suspends outside the
+workspace tab, resumes on re-entry, and stops on close/tab close.
 Different workers attach as distinct terminal tabs by address;
 reopening focuses the existing tab; closing only detaches. Agent statuses
 normalize backend values:
@@ -646,8 +647,9 @@ Neovim; Neovim holds only local attachment clients. Closing Neovim or
   notify_errors           true (vim.notify at ERROR level on errors)
   auto_insert_terminal    true (enter terminal mode when focusing a tab)
   transient_timeout_ms    4000 (toast duration near terminal; 0 = stay)
-  inbox_refresh_ms        30000 (workspace-active Inbox summary refresh;
-                          0 disables; stopped on workspace/tab close)
+  inbox_refresh_ms        30000 (active workspace-tab Inbox summary refresh;
+                          0 disables; suspended on other tabs, stopped on
+                          workspace/tab close)
   services                optional mocked/alternate service table (machines,
                           projects, agents, sessions, inbox, dashboard, pulls)
   keys                    deep-merged buffer-local key tables:
@@ -718,19 +720,25 @@ Common recovery:
   with `hc --help`; run failing command manually; retry/refresh; full details
   stay in Status details.
 - Stale statuses: no background agent/status poller; press r. Only the
-  lightweight Inbox summary refreshes while the workspace is active
-  (inbox_refresh_ms; 0 disables) and stops on close. Switching project/machine
-  clears old rows and ignores delayed old responses.
-- Inbox unavailable/stale/decided/send failed: backend must implement
-  inbox.list/read/respond (missing service shows backend_unavailable; r
-  retries). Stale/superseded messages, recorded decisions, revision/
-  recipient/plan mismatch, blank replies, and repeated confirms are blocked.
-  Uncertain delivery (timeout/uncertain flags/unconfirmed) blocks actions and
-  instructs checking the manager terminal before any further action;
-  definitive failed sends (send_failed/sent=false) report nothing was sent
-  and require refresh (r) before a new explicit preview+confirm. Backend
-  guards duplicate and uncertain decisions across restarts; no auto-send,
-  forced delivery, or silent retry.
+  lightweight Inbox summary refreshes while the workspace tab is active
+  (inbox_refresh_ms; 0 disables); it suspends outside the workspace tab,
+  resumes on re-entry, and stops on close. Switching project/machine clears
+  old rows and ignores delayed old responses.
+- Inbox unavailable/stale/decided/delivered/uncertain/send failed: backend
+  must implement inbox.list/read/respond (missing service shows
+  backend_unavailable; r retries). Stale/superseded messages, recorded
+  decisions, revision/recipient/plan mismatch, blank replies, and repeated
+  confirms are blocked. state_error after delivery/duplicate with sent=true,
+  delivered=true, uncertain=false, decision shows delivered/already-delivered
+  + decision, warns if persistence failed, and stays blocked (also after r)
+  without retry encouragement. Uncertain delivery (uncertain=true, including
+  uncertain_delivery with sent=false, uncertain=true; timeouts) blocks and
+  instructs checking the manager terminal before any further action.
+  Malformed/missing success payloads without definitive failure are treated
+  as uncertain (never "nothing sent"). Only explicit definitive failures
+  (sent=false/uncertain=false or send_failed) report nothing sent and require
+  refresh before a new preview+confirm. Backend guards duplicate/uncertain
+  decisions across restarts; no auto-send, forced delivery, or silent retry.
 - Dashboard unavailable/unknown/zero/attach unavailable: available=false
   shows Dashboard unavailable (with reason); missing payloads show unknown
   data; an available empty worker list shows Workers: 0 total / No workers.
@@ -805,8 +813,15 @@ input where applicable.
     -- [HERDR INBOX ACTION] message=<id> plan=<planId> action=<action>
     -- plus optional newline Tech Lead note: <note>; backend revalidates
     -- identity/revision/live manager and guards duplicate/uncertain decisions
-    -- across restarts before hc send; uncertain delivery must not encourage
-    -- retry (check manager terminal first); no forced delivery/silent retry
+    -- across restarts before hc send. err with kind=state_error after delivery
+    -- or duplicate may carry sent=true,delivered=true,uncertain=false,
+    -- decision (plus duplicate/persistence flags): frontend shows accurate
+    -- Delivered/Already delivered + decision, warns if persistence failed,
+    -- and keeps blocked with no retry encouragement. uncertain_delivery with
+    -- sent=false,uncertain=true => uncertain/check manager terminal, no auto
+    -- retry; malformed/missing success payload => uncertain, never "nothing
+    -- sent"; definitive sent=false/uncertain=false/send_failed => nothing
+    -- sent + refresh required; no forced delivery/silent retry
   dashboard.get({ project_id }, cb)
     -> { manager?, workers, counts, available }
     -- existing agent records; counts.total and counts.needs_approval count
@@ -878,7 +893,11 @@ detach-only close, project scoping/switching and reopen persistence, Inbox
 top-entry/Actions counts + watcher stop on close, Inbox list/detail/read
 counts, approve/revise/reject/reply previews + explicit confirm, optional vs
 required note validation, cancellation, stale/decided/mismatch/uncertain-send
-blocking and no auto retry, loading/empty/failure/retry + stale callbacks,
+blocking and no auto retry (state_error delivered/already-delivered payloads,
+persistence warnings, uncertain_delivery, malformed/missing success payloads,
+definitive failed results), Inbox watcher suspend outside active workspace
+tab/resume on re-entry/stop on close, loading/empty/failure/retry + stale
+callbacks,
 Dashboard manager/totals/roles/models/needs-approval/attach dedupe and
 unavailable/unknown/zero states, PRs worker markers/detail fields/read-only/
 loading/empty/failure/retry/stale/context switching, project-view resizing,
@@ -945,13 +964,22 @@ Inbox:
 - Confirm calls inbox.respond with confirmed=true. Frontend rechecks id/plan/
   recipient/revision, stale/decision flags, action, and reply note; backend
   revalidates live manager and revision and guards duplicate/uncertain
-  decisions across restarts before hc send. Uncertain delivery (timeout/
-  uncertain flags/unconfirmed) blocks further actions and instructs checking
-  the manager terminal before any further action (no retry encouragement);
-  definitive failed sends (send_failed/sent=false) state nothing was sent and
-  require refresh (r) before a new explicit preview/confirm. No auto-send,
-  forced delivery, or silent retry. Success closes the view with a transient
-  confirmation.
+  decisions across restarts before hc send.
+- Delivery reporting: err.kind=state_error after delivery or duplicate with
+  sent=true, delivered=true, uncertain=false, decision shows accurate
+  "Delivered to <recipient> (decision: ...)" or "Already delivered to
+  <recipient> (decision: ...)" state, warns when inbox state persistence
+  failed ("Warning: inbox state persistence failed; do not retry."), retains
+  the delivered/already block (also after r reread), and never encourages
+  retry. Uncertain delivery (uncertain=true, including uncertain_delivery
+  with sent=false, uncertain=true; timeouts) blocks and instructs checking
+  the manager terminal before any further action with no auto retry.
+  Malformed or missing success payloads without a definitive failure are
+  treated as uncertain (never "nothing was sent") and stay blocked.
+  Definitive failed sends (explicit sent=false/uncertain=false or
+  send_failed) state nothing was sent and require refresh (r) before a new
+  explicit preview/confirm. No auto-send, forced delivery, or silent retry.
+  Normal success closes the view with a transient confirmation.
 
 Dashboard:
 - dashboard.get({ project_id }) returns manager, workers, counts, available.
@@ -980,9 +1008,11 @@ PRs:
   details or closes.
 
 Watcher/startup: inbox_refresh_ms (default 30000; 0 disables) refreshes the
-lightweight Inbox summary through inbox.list only while the workspace is open
-and a project is selected; it stops/closes on :HerdrClose, workspace close, or
-external tab close and never runs in plain nvim startup. No services, agents,
-messages, or GitHub mutations are started automatically.
+lightweight Inbox summary through inbox.list only while the workspace tab is
+open, active (foreground), and a project is selected. Switching to an editor
+or other tab suspends periodic backend calls/timer; returning to the
+workspace tab resumes; :HerdrClose, workspace close, or external tab close
+stops and closes the timer fully. It never runs in plain nvim startup. No
+services, agents, messages, or GitHub mutations are started automatically.
 
 vim:tw=78:ts=8:sw=2:et:ft=help:norl:

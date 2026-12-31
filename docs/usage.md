@@ -252,7 +252,8 @@ Empty states are short and specific:
 
 Data refreshes on open, machine/project selection, actions, and `r`; there is
 no background agent/status poller (only the lightweight Inbox summary refresh
-runs while the workspace is active, stopped on close). Switching
+runs while the workspace tab is active: suspended on other tabs, stopped on
+close). Switching
 project/machine clears old rows immediately and ignores delayed responses from
 the previous context.
 
@@ -939,7 +940,7 @@ and each message's kind (`plan`, `blocker`, `report`, ...), title, priority,
 unread/urgent/stale/decision flags, and plan ID when present. Urgent counts
 cover `urgent`/`critical`/`high` priority messages, distinct from routine
 `action` plans; unread counts are independent. The top entry shows
-`Inbox <unread>/<urgent>` while the workspace is active.
+`Inbox <unread>/<urgent>` while the workspace tab is active.
 
 Keys in the list: `j`/`k` (or arrows) move, `<CR>` opens details, `r`
 refreshes, `q`/`<Esc>` closes. Details call `inbox.read({ project_id, id })`
@@ -976,15 +977,35 @@ revision and live project manager before sending the exact Herdr action via
 revision, stale/decision flags, and reply note. Stale, mismatched, already
 decided, or repeated confirms are blocked with an error; failures never
 auto-send, force delivery, or silently retry. Delivery outcomes are
-distinguished: uncertain delivery (for example `timeout`, `uncertain`/
-`uncertain_delivery` flags, or unconfirmed send kinds) blocks further actions
-and instructs you to check the manager terminal (`managerTerminal`) before any
-further action rather than encouraging retry; definitive failed sends (for
-example `send_failed` or `sent = false`) report that nothing was sent and
-require a manual refresh (`r`) before a new explicit preview+confirm. Backend
-guards duplicate and uncertain decisions across restarts; after an uncertain
-outcome, verify the manager terminal first. Successful sends close the view
-and show a transient confirmation.
+distinguished accurately:
+
+- **Delivered / already delivered with `state_error`:** if the backend returns
+  `err.kind = "state_error"` after delivery or a duplicate with
+  `sent = true`, `delivered = true`, `uncertain = false`, and `decision`, the
+  view reports `Delivered to <recipient> (decision: ...)` or `Already
+  delivered to <recipient> (decision: ...)`, keeps the action blocked, and
+  never encourages retry. If inbox state persistence failed (explicit
+  `persistence_failed`/`persisted` fields, persistence message, or a
+  non-duplicate `state_error`), a warning states the persistence failure and
+  says not to retry. The delivered/already block remains across details and
+  `r` re-reads.
+- **Uncertain delivery:** `uncertain = true` (including
+  `uncertain_delivery` with `sent = false, uncertain = true`), uncertain send
+  kinds, or timeouts without a definitive failure block actions and instruct
+  checking the manager terminal (`managerTerminal`) before any further action;
+  there is no automatic retry and no retry encouragement.
+- **Malformed or missing success payload:** responses without a confirmed
+  success or a definitive failure never claim that nothing was sent; they are
+  treated as uncertain, keep actions blocked, and instruct checking the
+  manager terminal before any further action.
+- **Definitive failed send:** only explicit failure (`sent = false`,
+  `uncertain = false`/definitive failure, or a definitive error such as
+  `send_failed`) reports `Send failed and nothing was sent; refresh (r) before
+  trying again.` and requires a manual refresh before a new explicit
+  preview+confirm.
+
+Backend guards duplicate and uncertain decisions across restarts; successful
+sends close the view and show a transient confirmation.
 
 ### Dashboard
 
@@ -1024,10 +1045,13 @@ Keys: `j`/`k` (or arrows) select, `<CR>` opens details, `r` refreshes/retries,
 
 A lightweight inbox summary watcher calls `inbox.list({ project_id })` on
 `inbox_refresh_ms` (default 30000; `0` disables) to update top-right/Actions
-counts only while the workspace is open and a project is selected. It stops
-and closes its timer on `:HerdrClose`, workspace close, or external tab close.
-It never runs in a plain `nvim` session. Settings/features do not start
-services, launch agents, send messages, or run GitHub mutations.
+counts only while the workspace tab is open, active (foreground), and a
+project is selected. Switching to an editor or other tab suspends periodic
+backend calls and its timer; returning to the workspace tab resumes the timer
+and refresh. It stops and closes its timer fully on `:HerdrClose`, workspace
+close, or external tab close. It never runs in a plain `nvim` session.
+Settings/features do not start services, launch agents, send messages, or run
+GitHub mutations.
 
 ## Shells, terminal tabs, and persistence
 
@@ -1158,9 +1182,12 @@ backend (the frontend never treats one as the other; `inbox.read` and
 automatically; responses use explicit confirmed `inbox.respond` calls and the
 backend revalidates the revision and live project manager before `hc send`.
 The backend also guards duplicate and uncertain decisions across restarts;
-uncertain delivery instructs checking the manager terminal before any further
-action and is distinguished from a definitive failed send. Dashboard and PRs
-views do not write state; GitHub operations are read-only.
+`state_error` after delivery/duplicate (`sent=true, delivered=true,
+uncertain=false, decision`) is displayed as delivered or already delivered
+(including a warning if persistence failed) and stays blocked; uncertain
+delivery instructs checking the manager terminal before any further action,
+and only definitive failures report nothing sent. Dashboard and PRs views do
+not write state; GitHub operations are read-only.
 
 Persistent terminals are owned by Herdr, not Neovim: manager, worker, and
 shell sessions are created with background/outlive flags and labels. Neovim
@@ -1208,10 +1235,10 @@ Common issues:
 | Manager not found / duplicate manager concern | Ensure the manager terminal is live and labelled `herdr.project=<plugin registry project-id>` plus exact `herdr.role=manager` (and optional kind/agent labels). Discovery queries those exact labels: when returned label metadata is present/nonempty, both are verified and other project IDs/roles are skipped; compact rows with absent/empty labels from that filtered query are trusted. Finished terminals are ignored. `projects.workers` result `manager` is authoritative in the sidebar; compact manager sessions are a fallback. `projects.launch_manager` reconnects to a matching live manager; relaunch/refresh with `r`. Live sessions for the selected machine can always be attached directly from Actions → **Attach session**. |
 | Worker missing from Agents | Confirm the worker is live (not finished) and labelled `herdr.project=<project-id>` plus exact `herdr.role=worker` (and optional `herdr.worker-role=backend|frontend|qa`); project id is the generated id in `projects.json`, not the name. When returned label metadata is nonempty the backend verifies it and rejects conflicting project IDs/roles; compact rows with absent/empty labels from the filtered query are trusted, while sidebar records with conflicting explicit project IDs are discarded. The second agent line shows `status · role · agent [· model]` when available (missing metadata is omitted); see [Worker discovery and label limitations](#worker-discovery-and-label-limitations). Missing row means Herdr/hc is not returning a live terminal with the expected labels/address after `r`; verify with `hc ls --json --label herdr.project=<id> --label herdr.role=worker`, then press `r` or reselect the project. Do not relabel or replace live sessions; the plugin does not spawn workers itself. |
 | Copy worker workflow unavailable / failed | Ensure a project is selected (the Actions entry is disabled without one) and that the backend implements `projects.worker_workflow({ project_id })`; a missing method reports `backend_unavailable`. If `has("clipboard")` is 0 or clipboard writes fail, the workflow is placed in the unnamed Vim register with a warning; paste it in the manager terminal with `<C-\><C-n>""pi`. If every write fails, the error kind is `clipboard_failed`. Errors stay transient and in Actions → **Status details**. The action only copies text for explicit manual paste into an existing manager; it never reads clipboard contents or auto-sends into reconnected sessions. |
-| Inbox unavailable / stale / decided / send failed or uncertain | Inbox requires a selected project and backend `inbox` methods (`list`, `read`, `respond`); missing methods show `backend_unavailable` with retry (`r`). Stale/superseded messages, existing decisions, mismatched revision/recipient/plan, blank replies, and repeated confirms are blocked. For uncertain delivery (timeout/uncertain flags/unconfirmed), check the manager terminal before any further action rather than retrying; for a definitive failed send (`send_failed`/`sent=false`), nothing was sent and refresh (`r`) is required before a new preview+confirm. Backend revalidates the live manager/revision and guards duplicate/uncertain decisions across restarts; failures never auto-retry. The watcher only runs while the workspace is active (`inbox_refresh_ms`; 0 disables). |
+| Inbox unavailable / stale / decided / delivered / uncertain / send failed | Inbox requires a selected project and backend `inbox` methods (`list`, `read`, `respond`); missing methods show `backend_unavailable` with retry (`r`). Stale/superseded messages, existing decisions, mismatched revision/recipient/plan, blank replies, and repeated confirms are blocked. `err.kind=state_error` with `sent=true, delivered=true, uncertain=false, decision` shows Delivered or Already delivered + decision, warns if inbox state persistence failed, and stays blocked without retry encouragement. Uncertain delivery (`uncertain_delivery` with `sent=false, uncertain=true`, timeouts, malformed/missing success payloads) blocks and instructs checking the manager terminal before any further action; malformed payloads never claim nothing was sent. Only explicit definitive failures report nothing was sent and require refresh (`r`) before a new preview+confirm. Backend revalidates the live manager/revision and guards duplicate/uncertain decisions across restarts; no auto-retry. The watcher runs only while the workspace tab is active (`inbox_refresh_ms`; 0 disables), suspends outside the workspace tab, resumes on re-entry, and stops on close. |
 | Dashboard unavailable / unknown / zero / attach unavailable | `Dashboard unavailable` means backend `available = false` (often offline/unsupported project) and is distinct from `Dashboard data unknown` (missing payload) and an available `Workers: 0 total · 0 needs approval` list. Attach requires the selected manager/worker to have a live terminal address; otherwise attach is disabled. Press `r` to refresh. |
 | PRs failed / empty / not worker-marked | PRs require the authenticated GitHub CLI (`gh`) for the project repository and backend `pulls.list`/`pulls.get`; it is read-only and never mutates PRs. `gh` auth/offline errors show kind/message/Hint/Run with `r` retry. A PR is flagged `[worker]` only from Herdr markers (`worker`/`assignment` fields, `<!-- herdr-pr project=<id> worker=<role> assignment=<id> -->`, `HERDR_PR` JSON, or body/branch/title `herdr.worker-role`/`herdr.assignment` markers); worker detection does not change GitHub data. |
-| Status looks stale | The workspace does not poll agent status; press `r` (refresh) or switch project/machine. Only the lightweight Inbox summary refreshes while the workspace is active (stopped on close). Terminal exit updates the active tab status automatically. SSH login completions require retry/refresh. |
+| Status looks stale | The workspace does not poll agent status; press `r` (refresh) or switch project/machine. Only the lightweight Inbox summary refreshes while the workspace tab is active (suspended on other tabs, stopped on close). Terminal exit updates the active tab status automatically. SSH login completions require retry/refresh. |
 | Terminal tab exited / attachment lost | The local `hc attach` client or command ended; Status details shows the active tab status (`exited` / `exit N`). Close with `x` and create a new shell (`t`), or reattach the persistent session from Actions → **Attach session**; the Herdr session itself is not killed by the plugin. |
 | Malformed JSON / `invalid_output`, `hc_failed`, `timeout` | Check `hc --help`/version and run the failing `hc` command manually; ensure the installed `hc` supports the flags/json used by backend services. Retry with `r`; errors never crash the workspace and full details stay in Actions → **Status details**. |
 | `:help herdrctl` not found | The repository is `herdctl.nvim` but the help tag is `herdrctl`; ensure the plugin `doc/` directory is on `runtimepath`, or run `:helptags <plugin-dir>/doc`. |
@@ -1255,7 +1282,7 @@ Contract:
 | `sessions.detach` | `{ id }` | `{ id, detached = true, killed = false, persistent = true }`; no `hc` CLI call, never kills. |
 | `inbox.list` | `{ project_id }` | `{ messages, unread_count, urgent_count }` from the selected repository's Git common dir `herdr-inbox` Markdown messages (including linked worktrees and `HERDR_INBOX` headers). Message fields: `id, planId, kind, title, priority, createdAt, managerTerminal, unread, stale, decision, revision_token` (list omits body). `urgent_count` counts urgent/critical/high priority messages (not routine action plans); `unread_count` is independent. Backend persists read and decision state separately. |
 | `inbox.read` | `{ project_id, id }` | `{ message }` including `body` and current opaque `revision_token`; marks/records read state separately from decisions. |
-| `inbox.respond` | `{ project_id, id, planId, managerTerminal, revision_token, action, note, confirmed = true }` | `{ sent = true, decision }` after revalidating live project manager identity, revision/content, stale/decided flags, and action validity. Plans allow `approve`/`revise`/`reject` with optional note; non-plans allow `reply` with required non-empty note. Wire text: `[HERDR INBOX ACTION] message=<id> plan=<planId> action=<action>` plus optional newline `Tech Lead note: <note>`, sent to the exact manager via `hc send`. Failures return normalized `cb(err, nil)`; uncertain delivery (timeout/uncertain flags/unconfirmed) is distinguished from definitive failure and instructs checking the manager terminal before any further action; backend guards duplicate/uncertain decisions across restarts. No forced delivery or silent retries. `decision` is nil or an action string; `stale` also covers superseded plans. |
+| `inbox.respond` | `{ project_id, id, planId, managerTerminal, revision_token, action, note, confirmed = true }` | `{ sent = true, decision }` after revalidating live project manager identity, revision/content, stale/decided flags, and action validity. Plans allow `approve`/`revise`/`reject` with optional note; non-plans allow `reply` with required non-empty note. Wire text: `[HERDR INBOX ACTION] message=<id> plan=<planId> action=<action>` plus optional newline `Tech Lead note: <note>`, sent to the exact manager via `hc send`. Bad state errors may return `cb(err, nil)` with `kind=state_error` and `sent=true, delivered=true, uncertain=false, decision` after delivery or duplicate (optional duplicate/persistence flags), which the frontend shows as Delivered/Already delivered, warns on persistence failure, and keeps blocked without encouraging retry. Uncertain delivery uses `uncertain=true` (including `kind=uncertain_delivery, sent=false, uncertain=true`) or timeouts; malformed/missing success payloads are treated as uncertain, never as "nothing sent"; only explicit definitive failures report nothing sent. Backend guards duplicate/uncertain decisions across restarts; no forced delivery or silent retries. `decision` is nil or an action string; `stale` also covers superseded plans. |
 | `dashboard.get` | `{ project_id }` | `{ manager?, workers, counts, available }` using existing agent/session records. `counts.total` and `counts.needs_approval` count workers only. `available = false` reports unavailable (distinct from `available = true` with zero workers); missing/unknown payloads are reported as unknown by the frontend. |
 | `pulls.list` | `{ project_id }` | `{ pulls }` read-only via authenticated `gh` in the project repository. Pull fields: `number, title, url, state, isDraft, author` (string), `baseRefName, headRefName, reviewDecision, worker, assignment, body, checks` (`{ name, status, conclusion }`). Backend recognizes `<!-- herdr-pr project=<registry-id> worker=<role> assignment=<id> -->` markers and `HERDR_PR` JSON in addition to raw `worker`/`assignment`; frontend parses the same markers as fallback. |
 | `pulls.get` | `{ project_id, number }` | `{ pull }` read-only detail for one PR; same fields as list. |
@@ -1337,8 +1364,12 @@ tabs, reopening existing tabs, detach-only closing, project scoping/switching
 and reopen persistence, Inbox top-entry/Actions counts and watcher stop on
 close, Inbox list/detail read counts, approve/revise/reject/reply previews and
 explicit confirmation, optional/required note validation, cancellation,
-stale/decided/mismatch/uncertain-send blocking and no auto retry, loading/
-empty/failure/retry and stale callbacks, Dashboard manager/totals/roles/models/
+stale/decided/mismatch/uncertain-send blocking and no auto retry (including
+state_error delivered/already-delivered payloads, persistence warnings,
+uncertain_delivery, malformed/missing success payloads, definitive failed
+results), inbox watcher suspend outside active workspace tab/resume on
+re-entry/stop on close, loading/empty/failure/retry and stale callbacks,
+Dashboard manager/totals/roles/models/
 needs-approval/attach-by-address dedupe and unavailable/unknown/zero states,
 PRs worker marker detection/detail fields/read-only guarantee/loading/empty/
 failure/retry/stale/context switching, project-view resizing, and health.

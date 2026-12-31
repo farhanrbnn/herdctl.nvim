@@ -213,6 +213,9 @@ local function start_inbox_watcher(ws)
       stop_inbox_watcher(ws)
       return
     end
+    if api.nvim_get_current_tabpage() ~= ws.tabpage then
+      return
+    end
     if not selected_project(ws) then
       return
     end
@@ -1397,6 +1400,33 @@ local function setup_lifecycle(ws)
       end)
     end,
   })
+  api.nvim_create_autocmd("TabLeave", {
+    group = group,
+    callback = function()
+      if not ws.open then
+        return
+      end
+      if ws.inbox_timer ~= nil and api.nvim_get_current_tabpage() == ws.tabpage then
+        stop_inbox_watcher(ws)
+      end
+    end,
+  })
+  api.nvim_create_autocmd("TabEnter", {
+    group = group,
+    callback = function()
+      vim.schedule(function()
+        if not alive(ws) then
+          return
+        end
+        if api.nvim_get_current_tabpage() ~= ws.tabpage then
+          return
+        end
+        if ws.inbox_timer == nil then
+          start_inbox_watcher(ws)
+        end
+      end)
+    end,
+  })
   api.nvim_create_autocmd("VimResized", {
     group = group,
     callback = function()
@@ -1507,6 +1537,9 @@ function M.open(opts)
   if state and state.open and api.nvim_tabpage_is_valid(state.tabpage) then
     api.nvim_set_current_tabpage(state.tabpage)
     focus_explorer(state)
+    if state.inbox_timer == nil then
+      start_inbox_watcher(state)
+    end
     if requested and state.requested_path ~= requested then
       state.requested_path = requested
       if not state.loading.projects then

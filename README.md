@@ -225,9 +225,13 @@ All workspace mappings are buffer-local and configurable through `opts.keys`.
   revision/message preview and sends only after explicit confirmation
   (`confirmed=true`). Stale, mismatched, already-decided, blank-reply, and
   repeated confirms are blocked; no automatic send, forced delivery, or
-  silent retry occurs. Uncertain delivery blocks further actions and instructs
-  checking the manager terminal before any further action, distinguished from
-  a definitive failed send (nothing sent; refresh before a new preview).
+  silent retry occurs. `state_error` responses with `sent=true, delivered=true,
+  uncertain=false, decision` display Delivered/Already delivered accurately,
+  warn if persistence failed, and stay blocked without retry encouragement.
+  Uncertain delivery (`uncertain_delivery` with `sent=false, uncertain=true`,
+  timeouts) and malformed/missing success payloads block with manager-terminal
+  check guidance and never claim nothing was sent; only explicit definitive
+  failures report nothing sent and require refresh before a new preview.
   Backend guards duplicate/uncertain decisions across restarts, and read and
   decision state persist separately. Urgent counts cover urgent/critical/high
   priorities, distinct from routine action plans, and unread counts are
@@ -251,8 +255,9 @@ All workspace mappings are buffer-local and configurable through `opts.keys`.
   `r` refreshes or retries; stale callbacks are ignored; loading, empty,
   failure, and retry states are shown. A lightweight inbox summary refresh
   runs via `inbox_refresh_ms` (default 30000; 0 disables) only while the
-  workspace is open and stops on workspace close/tab close. Normal `nvim`
-  startup still makes no Herdr/hc/gh calls.
+  workspace tab is open and active: switching to another tab suspends backend
+  calls/timer, returning resumes, and close/tab close stops it fully. Normal
+  `nvim` startup still makes no Herdr/hc/gh calls.
 
 ### Merged MVP notes and limits
 
@@ -311,7 +316,8 @@ All workspace mappings are buffer-local and configurable through `opts.keys`.
 - **Refresh and polling limits:** press `r` or use each view's refresh key;
   terminal exit updates the active tab status. No background agent/status
   polling runs; only the lightweight Inbox summary refreshes while the
-  workspace is active (`inbox_refresh_ms`, stopped on close). Transient
+  workspace tab is active (`inbox_refresh_ms`; suspended on other tabs,
+  stopped on close). Transient
   messages appear near the terminal and time out after
   `transient_timeout_ms`; **Status details** keeps selected project/machine,
   agents/status, separate active session/address/machine/project (with compact

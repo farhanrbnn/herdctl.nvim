@@ -556,6 +556,266 @@ test("Inbox blocks stale, decided and mismatched actions and never retries uncer
   h.assert_equals(ws.status.kind, "success")
 end)
 
+test("Inbox reports state_error delivery states and distinguishes uncertain or malformed outcomes", function()
+  local function open_action_case()
+    local services, state, calls = fixtures.make()
+    state.inbox = {
+      unread_count = 1,
+      urgent_count = 0,
+      messages = {
+        {
+          id = "msg-plan",
+          planId = "plan-1",
+          kind = "plan",
+          title = "Plan alpha",
+          priority = "action",
+          managerTerminal = "t-manager",
+          unread = true,
+          stale = false,
+          decision = nil,
+          revision_token = "rev-plan-1",
+          body = "Plan body.",
+        },
+      },
+    }
+    local ws = h.open_workspace(services, "/tmp/herdr-demo")
+    local workspace = require("herdrctl.ui.workspace")
+    h.wait_for(1500, function()
+      return ws.inbox ~= nil and ws.inbox.loaded == true
+    end, "summary loads")
+    workspace.open_inbox()
+    local screen = wait_inbox(ws, { loaded = true })
+    h.feed("<CR>")
+    wait_inbox(ws, { mode = "detail", detail = true })
+    h.feed("a")
+    wait_inbox(ws, { mode = "compose" })
+    h.feed("s")
+    wait_inbox(ws, { mode = "preview" })
+    return services, state, calls, ws, screen
+  end
+
+  -- Delivered after state_error (persistence failed): accurate delivered state.
+  local services, state, calls, ws, screen = open_action_case()
+  state.errors["inbox.respond"] = {
+    kind = "state_error",
+    message = "State update failed after delivery",
+    sent = true,
+    delivered = true,
+    uncertain = false,
+    decision = "approve",
+  }
+  h.feed("s")
+  h.wait_for(1000, function()
+    return fixtures.count_calls(calls, "inbox", "respond") == 1
+      and screen.inbox.respond_error ~= nil
+  end, "delivered state_error arrives")
+  local text = dialog_lines(ws)
+  h.assert_contains(text, "Error [state_error]: State update failed after delivery")
+  h.assert_contains(text, "Delivered to t-manager (decision: approve).")
+  h.assert_contains(text, "Do not send again; this action stays blocked.")
+  h.assert_contains(text, "Warning: inbox state persistence failed; do not retry.")
+  h.assert_contains(text, "Esc/q back · delivered; do not retry")
+  h.assert_equals(text:find("nothing was sent", 1, true), nil)
+  h.assert_equals(text:find("refresh required before another attempt", 1, true), nil)
+  h.assert_equals(text:find("check the manager terminal", 1, true), nil)
+  h.assert_equals(screen.inbox.mode, "preview")
+  h.feed("s")
+  h.wait_pending(60)
+  h.assert_equals(fixtures.count_calls(calls, "inbox", "respond"), 1,
+    "delivered state stays blocked")
+  h.feed("<Esc>")
+  wait_inbox(ws, { mode = "detail" })
+  text = dialog_lines(ws)
+  h.assert_contains(text, "Actions disabled: delivered to t-manager (decision: approve).")
+  h.assert_contains(text, "Do not send again; this action stays blocked.")
+  h.assert_contains(text, "Warning: inbox state persistence failed; do not retry.")
+  h.assert_equals(text:find("decision already recorded", 1, true), nil)
+  h.feed("r")
+  wait_inbox(ws, { mode = "detail", detail = true })
+  h.assert_contains(dialog_lines(ws), "Actions disabled: delivered to t-manager (decision: approve).")
+  h.feed("a")
+  h.wait_pending(50)
+  h.assert_equals(screen.inbox.mode, "detail", "delivered block survives reread")
+  h.assert_equals(fixtures.count_calls(calls, "inbox", "respond"), 1)
+  vim.cmd("HerdrClose")
+
+  -- Duplicate/already-delivered state_error with exact delivery payload.
+  services, state, calls, ws, screen = open_action_case()
+  state.errors["inbox.respond"] = {
+    kind = "state_error",
+    message = "Decision already delivered",
+    sent = true,
+    delivered = true,
+    uncertain = false,
+    decision = "approve",
+    duplicate = true,
+    persistence_failed = false,
+  }
+  h.feed("s")
+  h.wait_for(1000, function()
+    return fixtures.count_calls(calls, "inbox", "respond") == 1
+      and screen.inbox.respond_error ~= nil
+  end, "already delivered state_error arrives")
+  text = dialog_lines(ws)
+  h.assert_contains(text, "Error [state_error]: Decision already delivered")
+  h.assert_contains(text, "Already delivered to t-manager (decision: approve).")
+  h.assert_contains(text, "Do not send again; this action stays blocked.")
+  h.assert_contains(text, "Esc/q back · delivered; do not retry")
+  h.assert_equals(text:find("Warning: inbox state persistence failed", 1, true), nil,
+    "no persistence failure warning when state_error is only a duplicate")
+  h.assert_equals(text:find("nothing was sent", 1, true), nil)
+  h.assert_equals(text:find("check the manager terminal", 1, true), nil)
+  h.feed("s")
+  h.wait_pending(60)
+  h.assert_equals(fixtures.count_calls(calls, "inbox", "respond"), 1)
+  h.feed("<Esc>")
+  wait_inbox(ws, { mode = "detail" })
+  h.assert_contains(dialog_lines(ws), "Actions disabled: already delivered to t-manager (decision: approve).")
+  h.feed("a")
+  h.wait_pending(50)
+  h.assert_equals(screen.inbox.mode, "detail")
+  vim.cmd("HerdrClose")
+
+  -- uncertain_delivery with sent=false but uncertain=true stays blocked, no retry.
+  services, state, calls, ws, screen = open_action_case()
+  state.errors["inbox.respond"] = {
+    kind = "uncertain_delivery",
+    message = "Delivery could not be confirmed",
+    sent = false,
+    uncertain = true,
+  }
+  h.feed("s")
+  h.wait_for(1000, function()
+    return fixtures.count_calls(calls, "inbox", "respond") == 1
+      and screen.inbox.respond_error ~= nil
+  end, "uncertain_delivery arrives")
+  text = dialog_lines(ws)
+  h.assert_contains(text, "Error [uncertain_delivery]: Delivery could not be confirmed")
+  h.assert_contains(text, "Delivery outcome uncertain; check the manager terminal before any further action.")
+  h.assert_contains(text, "Esc/q back · no automatic retry")
+  h.assert_equals(text:find("nothing was sent", 1, true), nil)
+  h.assert_equals(text:find("Delivered to t-manager", 1, true), nil)
+  h.wait_pending(80)
+  h.assert_equals(fixtures.count_calls(calls, "inbox", "respond"), 1,
+    "uncertain_delivery is never retried automatically")
+  h.feed("s")
+  h.wait_pending(50)
+  h.assert_equals(fixtures.count_calls(calls, "inbox", "respond"), 1)
+  h.feed("<Esc>")
+  wait_inbox(ws, { mode = "detail" })
+  h.assert_contains(dialog_lines(ws), "Actions disabled: delivery outcome is uncertain.")
+  h.assert_contains(dialog_lines(ws),
+    "Check the manager terminal (t-manager) before any further action.")
+  h.feed("r")
+  wait_inbox(ws, { mode = "detail", detail = true })
+  h.assert_contains(dialog_lines(ws), "Actions disabled: delivery outcome is uncertain.")
+  h.feed("a")
+  h.wait_pending(50)
+  h.assert_equals(screen.inbox.mode, "detail")
+  h.assert_equals(fixtures.count_calls(calls, "inbox", "respond"), 1)
+  vim.cmd("HerdrClose")
+
+  -- Malformed or missing success payload without definitive failure.
+  services, state, calls, ws, screen = open_action_case()
+  local respond_count = 0
+  local response_payload = nil
+  services.inbox.respond = function(input, cb)
+    respond_count = respond_count + 1
+    vim.schedule(function()
+      cb(nil, response_payload)
+    end)
+  end
+  h.feed("s")
+  h.wait_for(1000, function()
+    return respond_count == 1 and screen.inbox.respond_error ~= nil
+  end, "missing success payload arrives")
+  text = dialog_lines(ws)
+  h.assert_contains(text, "Delivery outcome uncertain; response did not confirm whether the message was sent.")
+  h.assert_contains(text, "Check the manager terminal before any further action.")
+  h.assert_contains(text, "Esc/q back · no automatic retry")
+  h.assert_equals(text:find("nothing was sent", 1, true), nil,
+    "missing success payload must not claim nothing was sent")
+  h.assert_equals(text:find("Delivered to t-manager", 1, true), nil)
+  h.feed("s")
+  h.wait_pending(60)
+  h.assert_equals(respond_count, 1, "malformed outcome must not auto retry")
+  h.feed("<Esc>")
+  wait_inbox(ws, { mode = "detail" })
+  h.assert_contains(dialog_lines(ws), "Actions disabled: delivery outcome is uncertain.")
+  h.feed("r")
+  wait_inbox(ws, { mode = "detail", detail = true })
+  h.assert_contains(dialog_lines(ws), "Actions disabled: delivery outcome is uncertain.")
+  vim.cmd("HerdrClose")
+
+  services, state, calls, ws, screen = open_action_case()
+  respond_count = 0
+  response_payload = { decision = "approve" }
+  services.inbox.respond = function(input, cb)
+    respond_count = respond_count + 1
+    vim.schedule(function()
+      cb(nil, response_payload)
+    end)
+  end
+  h.feed("s")
+  h.wait_for(1000, function()
+    return respond_count == 1 and screen.inbox.respond_error ~= nil
+  end, "malformed success payload arrives")
+  text = dialog_lines(ws)
+  h.assert_contains(text, "Delivery outcome uncertain; response did not confirm whether the message was sent.")
+  h.assert_equals(text:find("nothing was sent", 1, true), nil,
+    "malformed payload without sent field must not claim nothing was sent")
+  h.feed("s")
+  h.wait_pending(60)
+  h.assert_equals(respond_count, 1)
+  h.feed("<Esc>")
+  wait_inbox(ws, { mode = "detail" })
+  h.assert_contains(dialog_lines(ws), "Actions disabled: delivery outcome is uncertain.")
+  vim.cmd("HerdrClose")
+
+  -- Explicit definitive failed result still reports nothing sent.
+  services, state, calls, ws, screen = open_action_case()
+  respond_count = 0
+  services.inbox.respond = function(input, cb)
+    respond_count = respond_count + 1
+    vim.schedule(function()
+      cb(nil, { sent = false, uncertain = false, message = "Manager rejected send" })
+    end)
+  end
+  h.feed("s")
+  h.wait_for(1000, function()
+    return respond_count == 1 and screen.inbox.respond_error ~= nil
+  end, "definitive failed result arrives")
+  text = dialog_lines(ws)
+  h.assert_contains(text, "Send failed and nothing was sent; refresh (r) before trying again.")
+  h.assert_equals(text:find("check the manager terminal", 1, true), nil)
+  h.feed("<Esc>")
+  wait_inbox(ws, { mode = "detail" })
+  h.assert_contains(dialog_lines(ws), "Send failed and nothing was sent; press r to refresh before trying again.")
+  vim.cmd("HerdrClose")
+
+  -- Result-style uncertain failure with sent=false and uncertain=true.
+  services, state, calls, ws, screen = open_action_case()
+  respond_count = 0
+  services.inbox.respond = function(input, cb)
+    respond_count = respond_count + 1
+    vim.schedule(function()
+      cb(nil, { sent = false, uncertain = true })
+    end)
+  end
+  h.feed("s")
+  h.wait_for(1000, function()
+    return respond_count == 1 and screen.inbox.respond_error ~= nil
+  end, "result uncertain payload arrives")
+  text = dialog_lines(ws)
+  h.assert_contains(text, "Delivery outcome uncertain; check the manager terminal before any further action.")
+  h.assert_contains(text, "Esc/q back · no automatic retry")
+  h.assert_equals(text:find("nothing was sent", 1, true), nil)
+  h.feed("s")
+  h.wait_pending(60)
+  h.assert_equals(respond_count, 1)
+  vim.cmd("HerdrClose")
+end)
+
 test("Inbox handles loading, empty, failure, retry, missing data and stale callbacks", function()
   local services, state, calls = fixtures.make()
   local ws = h.open_workspace(services, "/tmp/herdr-demo")
@@ -633,6 +893,54 @@ test("Inbox handles loading, empty, failure, retry, missing data and stale callb
   end, "project switch closes inbox and refreshes summary")
   h.assert_equals(ws.dialog, nil, "project switch closes inbox dialog")
   h.assert_contains(ws.tabbar_line, "Inbox 0/0")
+end)
+
+test("Inbox watcher suspends outside workspace tab, resumes on re-entry, and stops on close", function()
+  local services, state, calls = fixtures.make()
+  state.inbox = sample_inbox()
+  local original_tab = api.nvim_get_current_tabpage()
+  local ws = h.open_workspace(services, "/tmp/herdr-demo", { inbox_refresh_ms = 40 })
+  local workspace = require("herdrctl.ui.workspace")
+  h.wait_for(1500, function()
+    return ws.inbox ~= nil and ws.inbox.loaded == true
+  end, "inbox summary loads")
+  h.assert_true(ws.inbox_timer ~= nil, "watcher timer starts while workspace active")
+  h.assert_true(api.nvim_get_current_tabpage() == ws.tabpage)
+  local active_call = fixtures.count_calls(calls, "inbox", "list")
+  h.wait_for(600, function()
+    return fixtures.count_calls(calls, "inbox", "list") > active_call
+  end, "watcher refreshes while workspace tab is active")
+
+  vim.cmd("tabprevious")
+  h.assert_true(api.nvim_get_current_tabpage() ~= ws.tabpage,
+    "switched outside workspace tab")
+  h.assert_true(api.nvim_get_current_tabpage() == original_tab)
+  h.assert_equals(ws.inbox_timer, nil, "watcher timer suspended outside workspace tab")
+  local calls_outside = fixtures.count_calls(calls, "inbox", "list")
+  h.wait_pending(200)
+  h.assert_equals(fixtures.count_calls(calls, "inbox", "list"), calls_outside,
+    "no periodic backend inbox calls while outside workspace tab")
+  h.assert_true(workspace.is_open(), "workspace still open in background")
+
+  vim.cmd("tabnext")
+  h.assert_true(api.nvim_get_current_tabpage() == ws.tabpage)
+  h.wait_for(1000, function()
+    return ws.inbox_timer ~= nil
+      and fixtures.count_calls(calls, "inbox", "list") > calls_outside
+  end, "watcher resumes on workspace tab re-entry")
+  local calls_resumed = fixtures.count_calls(calls, "inbox", "list")
+  h.wait_for(500, function()
+    return fixtures.count_calls(calls, "inbox", "list") > calls_resumed
+  end, "periodic refresh continues after resume")
+
+  vim.cmd("HerdrClose")
+  h.assert_false(workspace.is_open())
+  h.assert_equals(ws.inbox_timer, nil, "watcher stops fully on close")
+  local calls_closed = fixtures.count_calls(calls, "inbox", "list")
+  h.wait_pending(200)
+  h.assert_equals(fixtures.count_calls(calls, "inbox", "list"), calls_closed,
+    "no backend inbox calls after close")
+  h.assert_true(api.nvim_get_current_tabpage() == original_tab)
 end)
 
 test("Inbox dialog reflows on resize within editor bounds", function()

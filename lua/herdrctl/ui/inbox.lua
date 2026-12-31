@@ -38,35 +38,140 @@ local function append_error(lines, err)
   end
 end
 
-local function is_uncertain_delivery(err)
-  if type(err) ~= "table" then
-    return false
+local function delivery_outcome(err, result, fallback_decision)
+  local payload = nil
+  if type(err) == "table" then
+    payload = err
+  elseif type(result) == "table" then
+    payload = result
   end
-  if err.uncertain == true or err.delivery_uncertain == true or err.sent_unknown == true
-      or err.unconfirmed == true then
-    return true
+  local has_error = err ~= nil
+  local kind = payload and tostring(payload.kind or ""):lower() or ""
+  local message = payload and tostring(payload.message or "") or ""
+  local message_lower = message:lower()
+  local sent = nil
+  local delivered = nil
+  local uncertain_flag = nil
+  if payload ~= nil then
+    sent = payload.sent
+    delivered = payload.delivered
+    uncertain_flag = payload.uncertain
   end
-  local delivery = tostring(err.delivery or err.send_status or ""):lower()
-  if err.uncertain == false or err.delivery_uncertain == false or err.sent == false
-      or delivery == "failed" or delivery == "not_sent" then
-    return false
+  local delivery = payload and tostring(payload.delivery or payload.send_status or ""):lower() or ""
+  local decision = payload and payload.decision or nil
+  if type(decision) ~= "string" or decision == "" then
+    decision = fallback_decision
   end
-  if delivery == "uncertain" or delivery == "unknown" or delivery == "unconfirmed" then
-    return true
+  local already = payload ~= nil and (
+    payload.duplicate == true or payload.already_delivered == true
+    or payload.alreadyDelivered == true or payload.already_recorded == true
+    or payload.already_decided == true or payload.already_processed == true
+    or payload.already_handled == true or payload.redelivered == true
+    or payload.idempotent == true or payload.duplicate_decision == true
+    or payload.existing_decision ~= nil
+  )
+  if not already and message ~= "" then
+    for _, phrase in ipairs({
+      "already delivered",
+      "already recorded",
+      "already sent",
+      "already decided",
+      "already processed",
+      "already handled",
+      "duplicate",
+    }) do
+      if message_lower:find(phrase, 1, true) then
+        already = true
+        break
+      end
+    end
   end
-  local kind = tostring(err.kind or ""):lower()
-  if kind == "send_failed" or kind == "not_sent" or kind == "validation"
-      or kind == "stale" or kind == "mismatch" or kind == "duplicate_decision"
-      or kind == "blocked" or kind == "invalid_action" then
-    return false
+  local persistence_failed = payload ~= nil and (
+    payload.persistence_failed == true
+    or payload.persistenceFailed == true
+    or payload.persisted == false
+    or payload.state_persisted == false
+    or payload.statePersisted == false
+    or payload.persistence_error ~= nil
+    or message_lower:find("persist", 1, true) ~= nil
+    or message_lower:find("could not save", 1, true) ~= nil
+    or message_lower:find("failed to save", 1, true) ~= nil
+    or message_lower:find("could not write", 1, true) ~= nil
+    or message_lower:find("failed to write", 1, true) ~= nil
+    or kind == "state_error"
+  )
+  if kind == "state_error" and payload ~= nil then
+    local explicit_flag = payload.persistence_failed ~= nil or payload.persistenceFailed ~= nil
+      or payload.persisted ~= nil or payload.state_persisted ~= nil or payload.statePersisted ~= nil
+    local explicit_failed = payload.persistence_failed == true or payload.persistenceFailed == true
+      or payload.persisted == false or payload.state_persisted == false
+      or payload.statePersisted == false
+    local msg_mentions = message_lower:find("persist", 1, true) ~= nil
+      or message_lower:find("save", 1, true) ~= nil
+      or message_lower:find("write", 1, true) ~= nil
+    if explicit_flag then
+      persistence_failed = explicit_failed or msg_mentions
+    elseif msg_mentions then
+      persistence_failed = true
+    elseif already then
+      persistence_failed = false
+    else
+      persistence_failed = true
+    end
   end
-  if kind == "timeout" or kind == "send_timeout" or kind == "hc_timeout" then
-    return true
+  local uncertain = false
+  if uncertain_flag == true or delivery == "uncertain" or delivery == "unknown"
+      or delivery == "unconfirmed" or kind == "uncertain_delivery"
+      or kind:find("uncertain", 1, true) or kind:find("unconfirmed", 1, true)
+      or kind:find("not_confirmed", 1, true) then
+    uncertain = true
+  elseif sent ~= false and (kind == "timeout" or kind == "send_timeout" or kind == "hc_timeout") then
+    uncertain = true
   end
-  return kind:find("uncertain", 1, true) ~= nil
-    or kind:find("unconfirmed", 1, true) ~= nil
-    or kind:find("not_confirmed", 1, true) ~= nil
-    or kind:find("unknown", 1, true) ~= nil
+  local is_delivered = false
+  if delivered == true then
+    is_delivered = true
+  elseif delivered == false then
+    is_delivered = false
+  elseif sent == true and uncertain_flag ~= true and delivery ~= "uncertain"
+      and delivery ~= "unknown" and delivery ~= "unconfirmed"
+      and kind ~= "uncertain_delivery" then
+    is_delivered = true
+  end
+  if uncertain_flag == true and delivered ~= true then
+    is_delivered = false
+  end
+  local definitive_failure = false
+  if not is_delivered and not uncertain then
+    if (sent == false or delivered == false) and uncertain_flag ~= true then
+      definitive_failure = true
+    elseif has_error and (kind == "send_failed" or kind == "not_sent" or kind == "validation"
+        or kind == "stale" or kind == "mismatch" or kind == "duplicate_decision"
+        or kind == "blocked" or kind == "invalid_action") then
+      definitive_failure = true
+    end
+  end
+  local outcome
+  local unknown = false
+  if is_delivered then
+    outcome = "delivered"
+  elseif uncertain then
+    outcome = "uncertain"
+  elseif definitive_failure then
+    outcome = "failed"
+  else
+    outcome = "uncertain"
+    unknown = true
+  end
+  return {
+    outcome = outcome,
+    already = already,
+    persistence_failed = persistence_failed,
+    decision = decision,
+    unknown = unknown,
+    kind = kind,
+    message = message,
+  }
 end
 
 function M.open(ws, project, opts)
@@ -99,7 +204,9 @@ function M.open(ws, project, opts)
     respond_blocked = false,
     blocked_after_error = false,
     send_error_class = nil,
+    send_error_unknown = false,
     uncertain_sends = {},
+    delivered_sends = {},
     submitting = false,
     editing = false,
   }
@@ -342,7 +449,8 @@ function M.open(ws, project, opts)
     if state.mode ~= "detail" or state.detail_loading or state.detail_error or not state.detail then
       return false
     end
-    if state.blocked_after_error or state.uncertain_sends[state.detail.id] then
+    if state.blocked_after_error or state.uncertain_sends[state.detail.id]
+        or state.delivered_sends[state.detail.id] then
       return false
     end
     local actions = model.inbox_actions(state.detail)
@@ -481,60 +589,88 @@ function M.open(ws, project, opts)
         return
       end
       state.submitting = false
-      if err then
-        local normalized = backend.normalize_error(err) or { kind = "error", message = "Unknown error" }
-        local uncertain = is_uncertain_delivery(normalized)
-        state.respond_error = normalized
-        state.respond_blocked = true
-        state.blocked_after_error = true
-        if uncertain then
-          state.send_error_class = "uncertain"
-          state.uncertain_sends[snapshot.id] = true
-        else
-          state.send_error_class = "failed"
+      local outcome = delivery_outcome(err, result, snapshot.action)
+      local normalized = err ~= nil
+        and (backend.normalize_error(err) or { kind = "error", message = "Unknown error" })
+        or nil
+      if outcome.outcome == "delivered" then
+        local decision = type(outcome.decision) == "string" and outcome.decision ~= ""
+          and outcome.decision or snapshot.action
+        local block = {
+          decision = decision,
+          already = outcome.already == true,
+          persistence_failed = outcome.persistence_failed == true,
+          message = outcome.message,
+        }
+        state.delivered_sends[snapshot.id] = block
+        if state.detail then
+          state.detail.decision = decision
         end
-        workspace().report_error(ws, normalized, "inbox.respond")
-        if is_current() then
-          screen:render()
+        for _, message in ipairs(state.messages) do
+          if message.id == snapshot.id then
+            message.decision = decision
+            break
+          end
+        end
+        sync_summary()
+        if err ~= nil or block.already or block.persistence_failed then
+          state.respond_error = normalized
+          state.respond_blocked = true
+          state.blocked_after_error = true
+          state.send_error_class = block.already and "already_delivered" or "delivered"
+          state.send_error_unknown = false
+          if normalized ~= nil then
+            workspace().report_error(ws, normalized, "inbox.respond")
+          end
+          if is_current() then
+            screen:render()
+          end
+          return
+        end
+        local action = snapshot.action
+        local recipient = snapshot.managerTerminal
+        screen:close()
+        local wsmod = workspace()
+        if type(wsmod.set_status_message) == "function" then
+          wsmod.set_status_message(ws, "success",
+            "Inbox " .. action .. " sent to " .. recipient .. " (" .. decision .. ")")
         end
         return
       end
-      local sent = type(result) == "table" and result.sent == true
-      if not sent then
-        local normalized = {
+      if outcome.outcome == "failed" then
+        local failure = normalized or {
           kind = "send_failed",
           message = "Send failed and nothing was sent; refresh before trying again",
         }
-        state.respond_error = normalized
+        state.respond_error = failure
         state.respond_blocked = true
         state.blocked_after_error = true
         state.send_error_class = "failed"
+        state.send_error_unknown = false
+        if normalized ~= nil then
+          workspace().report_error(ws, normalized, "inbox.respond")
+        end
         if is_current() then
           screen:render()
         end
         return
       end
-      local decision = type(result) == "table" and result.decision or nil
-      if type(decision) ~= "string" or decision == "" then
-        decision = snapshot.action
+      local uncertain_error = normalized or {
+        kind = outcome.kind ~= "" and outcome.kind or "uncertain_delivery",
+        message = outcome.message ~= "" and outcome.message
+          or "Delivery outcome was not confirmed by the response",
+      }
+      state.respond_error = uncertain_error
+      state.respond_blocked = true
+      state.blocked_after_error = true
+      state.send_error_class = "uncertain"
+      state.send_error_unknown = outcome.unknown == true
+      state.uncertain_sends[snapshot.id] = true
+      if normalized ~= nil then
+        workspace().report_error(ws, normalized, "inbox.respond")
       end
-      if state.detail then
-        state.detail.decision = decision
-      end
-      for _, message in ipairs(state.messages) do
-        if message.id == snapshot.id then
-          message.decision = decision
-          break
-        end
-      end
-      sync_summary()
-      local action = snapshot.action
-      local recipient = snapshot.managerTerminal
-      screen:close()
-      local wsmod = workspace()
-      if type(wsmod.set_status_message) == "function" then
-        wsmod.set_status_message(ws, "success",
-          "Inbox " .. action .. " sent to " .. recipient .. " (" .. decision .. ")")
+      if is_current() then
+        screen:render()
       end
     end)
     return true
@@ -684,7 +820,17 @@ function M.open(ws, project, opts)
         end
         add("")
         local actions = model.inbox_actions(message)
-        if message.stale then
+        if state.delivered_sends[message.id] then
+          local block = state.delivered_sends[message.id]
+          local target = message.managerTerminal ~= "" and (" to " .. message.managerTerminal) or ""
+          local label = block.already and "already delivered" or "delivered"
+          add("Actions disabled: " .. label .. target .. " (decision: "
+            .. tostring(block.decision or message.decision or "unknown") .. ").")
+          add("Do not send again; this action stays blocked.")
+          if block.persistence_failed then
+            add("Warning: inbox state persistence failed; do not retry.")
+          end
+        elseif message.stale then
           add("Actions disabled: message is stale.")
         elseif message.decision then
           add("Actions disabled: decision already recorded (" .. tostring(message.decision) .. ").")
@@ -753,8 +899,28 @@ function M.open(ws, project, opts)
       add("")
       if state.submitting then
         add("Sending...")
+      elseif state.send_error_class == "delivered" or state.send_error_class == "already_delivered" then
+        local block = state.delivered_sends[snapshot.id] or {}
+        local recipient = tostring(snapshot.managerTerminal or "")
+        local target = recipient ~= "" and (" to " .. recipient) or ""
+        local decision = tostring(block.decision or snapshot.action or "unknown")
+        if state.send_error_class == "already_delivered" then
+          add("Already delivered" .. target .. " (decision: " .. decision .. ").")
+        else
+          add("Delivered" .. target .. " (decision: " .. decision .. ").")
+        end
+        add("Do not send again; this action stays blocked.")
+        if block.persistence_failed then
+          add("Warning: inbox state persistence failed; do not retry.")
+        end
+        add(clip("Esc/q back · delivered; do not retry"))
       elseif state.send_error_class == "uncertain" then
-        add("Delivery outcome uncertain; check the manager terminal before any further action.")
+        if state.send_error_unknown then
+          add("Delivery outcome uncertain; response did not confirm whether the message was sent.")
+          add("Check the manager terminal before any further action.")
+        else
+          add("Delivery outcome uncertain; check the manager terminal before any further action.")
+        end
         add(clip("Esc/q back · no automatic retry"))
       elseif state.respond_blocked then
         if state.send_error_class == "failed" then
