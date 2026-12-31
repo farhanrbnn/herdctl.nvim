@@ -369,6 +369,17 @@ t.test("projects.launch_manager launches once with labels and model", function()
   t.assert_eq(run_call[dash_idx + 2], "--no-daemon")
   t.assert_eq(run_call[dash_idx + 3], "--model")
   t.assert_eq(run_call[dash_idx + 4], "gpt-test")
+  local workflow_err, workflow = t.call(projects.worker_workflow, {
+    project_id = project.id,
+  }, { expect_async = true })
+  t.assert_nil(workflow_err)
+  t.assert_true(type(workflow.text) == "string" and workflow.text ~= "")
+  t.assert_true(workflow.text:find("\n", 1, true) ~= nil, "workflow should be multiline text")
+  t.assert_eq(run_call[dash_idx + 5], workflow.text, "fresh supported launch must append the workflow startup prompt")
+  t.assert_eq(#run_call, dash_idx + 5, "workflow prompt must be the final agent argv entry")
+  t.assert_eq(count_calls(fake, "send"), 0)
+  t.assert_eq(count_calls(fake, "get"), 0)
+  t.assert_eq(count_calls(fake, "exec"), 0)
   t.assert_eq(count_calls(fake, "kill"), 0)
   t.assert_eq(count_calls(fake, "rm"), 0)
 end)
@@ -402,8 +413,17 @@ t.test("projects.launch_manager reconnects to an existing manager without spawni
   t.assert_eq(result.manager.project_id, project.id)
   t.assert_eq(count_calls(fake, "ls"), 1)
   t.assert_eq(count_calls(fake, "run"), 0)
+  t.assert_eq(count_calls(fake, "send"), 0, "reconnect must not auto-send the workflow")
+  t.assert_eq(count_calls(fake, "get"), 0)
+  t.assert_eq(count_calls(fake, "exec"), 0)
   t.assert_eq(count_calls(fake, "kill"), 0)
   t.assert_eq(count_calls(fake, "rm"), 0)
+
+  local workflow_err, workflow = t.call(projects.worker_workflow, {
+    project_id = project.id,
+  }, { expect_async = true })
+  t.assert_nil(workflow_err)
+  t.assert_contains(workflow.text, "herdr.project=" .. project.id)
 end)
 
 t.test("projects.launch_manager ignores non-matching labeled managers", function()
@@ -429,6 +449,19 @@ t.test("projects.launch_manager ignores non-matching labeled managers", function
   t.assert_eq(result.reconnected, false)
   t.assert_eq(result.manager.address, "t55")
   t.assert_eq(count_calls(fake, "run"), 1)
+  local run_call
+  for _, call in ipairs(fake:calls()) do
+    if call[1] == "run" then
+      run_call = call
+    end
+  end
+  local dash_idx = arg_index(run_call, "--")
+  t.assert_true(dash_idx ~= nil)
+  t.assert_eq(run_call[dash_idx + 1], "codex")
+  t.assert_eq(run_call[dash_idx + 2], "--no-daemon")
+  t.assert_true(type(run_call[dash_idx + 3]) == "string" and run_call[dash_idx + 3] ~= "",
+    "fresh launch without a model must still deliver the workflow prompt")
+  t.assert_eq(run_call[dash_idx + 4], nil, "no model or extra args should be appended")
 end)
 
 t.test("projects.launch_manager serializes concurrent launches per project", function()
@@ -586,7 +619,252 @@ t.test("projects.launch_manager launches remote projects with --on and detected 
     { "--label", "herdr.role=manager" },
   })
   t.assert_true(ok_pairs, "remote run args missing " .. tostring(missing))
+  local dash_idx = arg_index(run_call, "--")
+  t.assert_true(dash_idx ~= nil)
+  t.assert_eq(run_call[dash_idx + 1], "codex")
+  t.assert_eq(run_call[dash_idx + 2], "--no-daemon")
+  local prompt = run_call[dash_idx + 3]
+  t.assert_true(type(prompt) == "string" and prompt ~= "")
+  t.assert_eq(#run_call, dash_idx + 3)
+  local _, workflow = t.call(projects.worker_workflow, { project_id = project.id })
+  t.assert_eq(prompt, workflow.text, "remote fresh launch must receive the same workflow text")
+  t.assert_contains(prompt, "--on 'prod'")
+  t.assert_contains(prompt, "'/srv/.herdr-worktrees/" .. project.id .. "/backend'")
+  t.assert_contains(prompt, "'/srv/.herdr-worktrees/" .. project.id .. "/frontend'")
+  t.assert_contains(prompt, "'/srv/.herdr-worktrees/" .. project.id .. "/qa'")
   t.assert_eq(count_calls(fake, "run"), 1)
+  t.assert_eq(count_calls(fake, "send"), 0)
+end)
+
+t.test("projects.launch_manager injects workflow through the opencode --prompt interface", function()
+  local fake, _, projects = setup({
+    ls_manager = { hidden_finished = 0, machines = {}, terminals = {} },
+    run = {
+      address = "t43",
+      state = "live",
+      status = "idle",
+      cwd = "/tmp/project",
+    },
+  }, { bin = { "opencode" } })
+  local alpha = make_project_dir(fake, "alpha")
+  local project = add_project(projects, "Alpha", alpha)
+  fake:clear_log()
+
+  local err, result = t.call(projects.launch_manager, {
+    project_id = project.id,
+    agent_kind = "opencode",
+    model = "vendor/model%1%s",
+  }, { expect_async = true })
+  t.assert_nil(err)
+  t.assert_eq(result.launched, true)
+  local run_call
+  for _, call in ipairs(fake:calls()) do
+    if call[1] == "run" then
+      run_call = call
+    end
+  end
+  t.assert_true(run_call ~= nil)
+  local dash_idx = arg_index(run_call, "--")
+  t.assert_true(dash_idx ~= nil)
+  t.assert_eq(run_call[dash_idx + 1], "opencode")
+  t.assert_eq(run_call[dash_idx + 2], "--model")
+  t.assert_eq(run_call[dash_idx + 3], "vendor/model%1%s")
+  t.assert_eq(run_call[dash_idx + 4], "--prompt")
+  local _, workflow = t.call(projects.worker_workflow, { project_id = project.id })
+  t.assert_eq(run_call[dash_idx + 5], workflow.text)
+  t.assert_eq(#run_call, dash_idx + 5)
+  t.assert_eq(count_calls(fake, "send"), 0)
+  t.assert_eq(count_calls(fake, "kill"), 0)
+  t.assert_eq(count_calls(fake, "rm"), 0)
+end)
+
+t.test("projects.launch_manager leaves unsupported clients without a startup prompt", function()
+  local fake, _, projects = setup({
+    ls_manager = { hidden_finished = 0, machines = {}, terminals = {} },
+    run = {
+      address = "t44",
+      state = "live",
+      status = "idle",
+      cwd = "/tmp/project",
+    },
+  }, { bin = { "aider" } })
+  local alpha = make_project_dir(fake, "alpha")
+  local project = add_project(projects, "Alpha", alpha)
+  fake:clear_log()
+
+  local err, result = t.call(projects.launch_manager, {
+    project_id = project.id,
+    agent_kind = "aider",
+    model = "aid%model",
+  }, { expect_async = true })
+  t.assert_nil(err)
+  t.assert_eq(result.launched, true)
+  local run_call
+  for _, call in ipairs(fake:calls()) do
+    if call[1] == "run" then
+      run_call = call
+    end
+  end
+  t.assert_true(run_call ~= nil)
+  local dash_idx = arg_index(run_call, "--")
+  t.assert_true(dash_idx ~= nil)
+  t.assert_eq(run_call[dash_idx + 1], "aider")
+  t.assert_eq(run_call[dash_idx + 2], "--model")
+  t.assert_eq(run_call[dash_idx + 3], "aid%model")
+  t.assert_eq(#run_call, dash_idx + 3, "unsupported clients must not receive a guessed prompt flag")
+  t.assert_eq(count_calls(fake, "send"), 0, "unsupported clients must not be auto-sent the workflow")
+
+  local workflow_err, workflow = t.call(projects.worker_workflow, {
+    project_id = project.id,
+  }, { expect_async = true })
+  t.assert_nil(workflow_err)
+  t.assert_true(type(workflow.text) == "string" and workflow.text ~= "")
+  t.assert_contains(workflow.text, "herdr.project=" .. project.id)
+
+  -- Configured clients without a verified prompt interface also receive only
+  -- their explicit interactive argv, with configured args/model args preserved.
+  local bin = make_bin(fake, { "mycli" })
+  t.configure(fake, {
+    agents = {
+      path = bin,
+      candidates = {
+        {
+          id = "mycli",
+          command = "mycli",
+          args = { "--interactive" },
+          model_args = { "--model", "{model}" },
+        },
+      },
+    },
+  })
+  projects = require("herdrctl.services.projects")
+  local beta = make_project_dir(fake, "beta")
+  local project2 = add_project(projects, "Beta", beta)
+  fake:clear_log()
+  local err2, result2 = t.call(projects.launch_manager, {
+    project_id = project2.id,
+    agent_kind = "mycli",
+    model = "m%2",
+  }, { expect_async = true })
+  t.assert_nil(err2)
+  t.assert_eq(result2.launched, true)
+  local run_call2
+  for _, call in ipairs(fake:calls()) do
+    if call[1] == "run" then
+      run_call2 = call
+    end
+  end
+  t.assert_true(run_call2 ~= nil)
+  local dash_idx2 = arg_index(run_call2, "--")
+  t.assert_true(dash_idx2 ~= nil)
+  t.assert_eq(run_call2[dash_idx2 + 1], "mycli")
+  t.assert_eq(run_call2[dash_idx2 + 2], "--interactive")
+  t.assert_eq(run_call2[dash_idx2 + 3], "--model")
+  t.assert_eq(run_call2[dash_idx2 + 4], "m%2")
+  t.assert_eq(#run_call2, dash_idx2 + 4)
+  t.assert_eq(count_calls(fake, "send"), 0)
+  local workflow_err2, workflow2 = t.call(projects.worker_workflow, {
+    project_id = project2.id,
+  }, { expect_async = true })
+  t.assert_nil(workflow_err2)
+  t.assert_contains(workflow2.text, "herdr.project=" .. project2.id)
+end)
+
+t.test("projects.worker_workflow returns project-specific safe text and validates input", function()
+  local fake, _, projects = setup()
+  local weird_name = "Alpha's $(project) `quoted`"
+  local weird_dir = fake.base .. "/alpha's $(dir)"
+  vim.fn.mkdir(weird_dir, "p")
+  local err, project = t.call(projects.add, {
+    name = weird_name,
+    path = weird_dir,
+    machine_id = "local",
+  }, { expect_async = true })
+  t.assert_nil(err)
+  local WorkerWorkflow = require("herdrctl.core.worker_workflow")
+  local q = WorkerWorkflow.shell_quote
+  local expected_root = fake.base .. "/.herdr-worktrees/" .. project.id
+  fake:clear_log()
+
+  local workflow_err, result = t.call(projects.worker_workflow, {
+    project_id = project.id,
+  }, { expect_async = true })
+  t.assert_nil(workflow_err)
+  t.assert_eq(#fake:calls(), 0, "worker_workflow must not call hc")
+  local text = result.text
+  t.assert_true(type(text) == "string" and text ~= "")
+  t.assert_contains(text, q(project.id))
+  t.assert_contains(text, q(project.name))
+  t.assert_contains(text, q(project.path))
+  t.assert_contains(text, q(expected_root))
+  t.assert_true(text:find(weird_name, 1, true) == nil, "raw user data must not be spliced unquoted into shell syntax")
+  t.assert_contains(text, q(weird_name))
+
+  for _, role in ipairs({ "backend", "frontend", "qa" }) do
+    t.assert_contains(text, "herdr.worker-role=" .. role)
+    t.assert_contains(text, q(expected_root .. "/" .. role))
+    t.assert_contains(text, q("worker/" .. role .. "/" .. project.id))
+    t.assert_contains(text, "--name " .. q("herdr-" .. role .. "-<ASSIGNMENT_ID>"))
+    t.assert_contains(text, "--cwd " .. q(expected_root .. "/" .. role))
+  end
+
+  local required = {
+    "Backend",
+    "Frontend",
+    "QA",
+    "at most six (6) active workers",
+    "Do not do any delegation work automatically on startup",
+    "Wait for explicit user authorization",
+    "one persistent process",
+    "dedicated safe Git worktree per role",
+    "reuse",
+    "queue the assignment",
+    "Preserve existing worker records and existing changes",
+    "distinct verified live terminal address",
+    'hc run --bg --json --outlive-parent --parent "$HC_TERMINAL_ID"',
+    "--label herdr.role=worker",
+    "--label herdr.worker-persistent=true",
+    "herdr.assignment=<ASSIGNMENT_ID>",
+    "herdr.assignment-status=working",
+    "herdr.agent=<AGENT_KIND>",
+    "herdr.model=<MODEL>",
+    "codex",
+    "claude",
+    "opencode",
+    "--prompt '<PROMPT>'",
+    "gemini",
+    "agy",
+    "--prompt-interactive '<PROMPT>'",
+    "hc get <address> --json",
+    "hc send",
+    "hc ls --json --label " .. q("herdr.project=" .. project.id) .. " --label herdr.role=worker",
+    "No internal subagents",
+    "no nested delegation",
+    "no shell background jobs",
+    "no polling loops",
+    "Do not automatically migrate existing background jobs, start services, edit repository policy files, deploy, or merge",
+    "How to tell when a worker is missing",
+    "Failure handling",
+  }
+  for _, needle in ipairs(required) do
+    t.assert_contains(text, needle)
+  end
+  t.assert_true(text:find(" --on ", 1, true) == nil, "local workflow must not include a remote --on launch flag")
+  t.assert_true(text:find("Wait for further assignments instead of exiting.", 1, true) ~= nil)
+
+  local bad_input, bad_result = t.call(projects.worker_workflow, "not-a-table", { expect_async = true })
+  t.assert_true(bad_result == nil)
+  t.assert_error(bad_input, "invalid_input", "table")
+
+  local missing_id, missing_result = t.call(projects.worker_workflow, {}, { expect_async = true })
+  t.assert_true(missing_result == nil)
+  t.assert_error(missing_id, "invalid_input", "project_id")
+
+  local unknown_err, unknown_result = t.call(projects.worker_workflow, {
+    project_id = "project-does-not-exist",
+  }, { expect_async = true })
+  t.assert_true(unknown_result == nil)
+  t.assert_error(unknown_err, "not_found", "Project not found")
 end)
 
 t.test("projects.workers discovers workers by project and role labels", function()
@@ -630,6 +908,7 @@ t.test("projects.workers discovers workers by project and role labels", function
         labels = {
           ["herdr.project"] = pid,
           ["herdr.role"] = "worker",
+          ["herdr.worker-role"] = "backend",
           ["herdr.agent"] = "opencode",
           ["herdr.model"] = "big-model",
         },
@@ -664,6 +943,7 @@ t.test("projects.workers discovers workers by project and role labels", function
   t.assert_eq(w1.address, "t20")
   t.assert_eq(w1.id, "t20")
   t.assert_eq(w1.role, "worker")
+  t.assert_eq(w1.worker_role, "backend")
   t.assert_eq(w1.project_id, pid)
   t.assert_eq(w1.agent_kind, "opencode")
   t.assert_eq(w1.agent, "opencode")
@@ -672,8 +952,10 @@ t.test("projects.workers discovers workers by project and role labels", function
   t.assert_eq(w1.status, "working")
   t.assert_eq(w1.labels["herdr.project"], pid)
   t.assert_eq(w1.labels["herdr.role"], "worker")
+  t.assert_eq(w1.labels["herdr.worker-role"], "backend")
   t.assert_eq(w2.address, "t23")
   t.assert_eq(w2.role, "worker")
+  t.assert_eq(w2.worker_role, nil)
   t.assert_eq(w2.project_id, pid)
   t.assert_true(type(result.manager) == "table", "workers result should also include live manager for explorer")
   t.assert_eq(result.manager.address, "t19")

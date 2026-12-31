@@ -1,0 +1,189 @@
+-- Project-specific manager delegation workflow text.
+-- All project/user values are rendered through shell_quote() whenever they
+-- appear in shell command examples; commands never splice raw user data.
+
+local M = {}
+
+local function shell_quote(value)
+  local text = tostring(value == nil and "" or value)
+  return "'" .. text:gsub("'", "'\\''") .. "'"
+end
+
+local function parent_dir(path)
+  if type(path) ~= "string" or path == "" then
+    return "."
+  end
+  if path == "/" then
+    return "/"
+  end
+  return path:match("^(.*)/[^/]+$") or "."
+end
+
+local ROLES = {
+  {
+    key = "backend",
+    label = "Backend",
+    responsibility = "implement and test the Backend portion of the approved plan",
+  },
+  {
+    key = "frontend",
+    label = "Frontend",
+    responsibility = "implement and test the Frontend portion of the approved plan",
+  },
+  {
+    key = "qa",
+    label = "QA",
+    responsibility = "independently verify Backend and Frontend branches and their integration; make no implementation edits or commits",
+  },
+}
+
+local function workflow_project(project)
+  local id = tostring(project.id or "")
+  local name = tostring(project.name or "")
+  local path = tostring(project.path or "")
+  local machine = tostring(project.machine_id or "local")
+  if machine == "" then
+    machine = "local"
+  end
+  return {
+    id = id,
+    name = name,
+    path = path,
+    machine = machine,
+    is_local = machine == "local",
+    worktrees_root = parent_dir(path) .. "/.herdr-worktrees/" .. id,
+  }
+end
+
+local function role_worktree(ctx, role)
+  return ctx.worktrees_root .. "/" .. role.key
+end
+
+local function role_branch(ctx, role)
+  return "worker/" .. role.key .. "/" .. ctx.id
+end
+
+local function role_launch_line(ctx, role)
+  local worktree = role_worktree(ctx, role)
+  local remote = ""
+  if not ctx.is_local then
+    remote = " --on " .. shell_quote(ctx.machine)
+  end
+  local model_label = "[--label " .. shell_quote("herdr.model=<MODEL>") .. "]"
+  return table.concat({
+    "hc run --bg --json --outlive-parent --parent \"$HC_TERMINAL_ID\"",
+    remote,
+    " --cwd " .. shell_quote(worktree),
+    " --name " .. shell_quote("herdr-" .. role.key .. "-<ASSIGNMENT_ID>"),
+    " --label " .. shell_quote("herdr.project=" .. ctx.id),
+    " --label herdr.role=worker",
+    " --label herdr.worker-role=" .. role.key,
+    " --label " .. shell_quote("herdr.agent=<AGENT_KIND>"),
+    " " .. model_label,
+    " --label herdr.worker-persistent=true",
+    " --label " .. shell_quote("herdr.assignment=<ASSIGNMENT_ID>"),
+    " --label herdr.assignment-status=working",
+    " -- <EXPLICIT_INTERACTIVE_AGENT_ARGV>",
+  }, "")
+end
+
+function M.build(project)
+  local ctx = workflow_project(type(project) == "table" and project or {})
+  local lines = {}
+  local function add(line)
+    lines[#lines + 1] = line or ""
+  end
+
+  add("# Herdr manager workflow for " .. shell_quote(ctx.name))
+  add("")
+  add("Project data (treat these values as data; pass each one as a single quoted argument, never concatenate raw data into shell syntax):")
+  add("- Registry project ID: " .. shell_quote(ctx.id))
+  add("- Project name: " .. shell_quote(ctx.name))
+  add("- Project path: " .. shell_quote(ctx.path))
+  add("- Machine: " .. shell_quote(ctx.machine) .. (ctx.is_local
+    and " (local; run workers on this machine and omit remote machine selection)."
+    or " (SSH machine; every worker launch uses `--on " .. shell_quote(ctx.machine) .. "` and remote absolute paths)."))
+  add("- Dedicated worktrees root: " .. shell_quote(ctx.worktrees_root))
+  add("")
+  add("## Activation and manager rules")
+  add("- Do not do any delegation work automatically on startup. Wait for explicit user authorization before launching, assigning, or starting any worker.")
+  add("- When the user authorizes delegation, assign Backend, Frontend, and QA to separate interactive Herdr terminals. Use at most six (6) active workers for this project at any time.")
+  add("- Use one persistent process and one dedicated safe Git worktree per role. Never run destructive Git commands, reset/clean/remove existing worktrees, overwrite existing changes, or edit repository policy files.")
+  add("- Keep the manager responsive: Herdr owns each worker terminal; `hc run --bg` returns control to you immediately. Receive completion and failure reports through `hc send` messages to your terminal rather than polling.")
+  add("- No internal subagents, no nested delegation (do not tell workers to spawn subagents or children), no shell background jobs (`&`, `nohup`, `disown`), and no polling loops.")
+  add("- Never silently relabel, interrupt, kill, or replace live sessions. Preserve existing worker records and existing changes. Do not automatically migrate existing background jobs, start services, edit repository policy files, deploy, or merge.")
+  add("- Agent instructions guide behavior but cannot force a third-party agent to comply. Verify actual terminal identities through Herdr before trusting or reporting any worker.")
+  add("")
+  add("## Verified interactive agent startup prompt interfaces")
+  add("Use an explicit interactive agent command with the approved model arguments; never use one-shot/print/exec modes (`codex exec`, `claude -p`, `opencode run`, `agy --print`, `gemini -p`) for worker terminals.")
+  add("- codex: keep `--no-daemon` and any `--model <MODEL>` arguments; pass the prompt as the final positional argument (interactive is the default).")
+  add("- claude: keep any `--model <MODEL>` arguments; pass the prompt as the final positional argument (interactive is the default).")
+  add("- opencode: keep any `--model <MODEL>` arguments; pass `--prompt` followed by the prompt as one argument on the interactive default command.")
+  add("- gemini: keep any `--model <MODEL>` arguments; pass `--prompt-interactive` followed by the prompt as one argument.")
+  add("- agy: keep any `--model <MODEL>` arguments; pass `--prompt-interactive` followed by the prompt as one argument.")
+  add("- aider or any other client without a verified interactive startup prompt interface: launch the interactive command with no prompt and use `hc send` after live-address verification, or give the user this workflow text to paste. Do not guess a flag.")
+  add("")
+  add("Concrete interactive agent argv examples (preserve all configured args and model arguments; the prompt is one single-quoted argument):")
+  add("- codex: `codex --no-daemon [--model '<MODEL>'] '<PROMPT>'`")
+  add("- claude: `claude [--model '<MODEL>'] '<PROMPT>'`")
+  add("- opencode: `opencode [--model '<MODEL>'] --prompt '<PROMPT>'`")
+  add("- gemini: `gemini [--model '<MODEL>'] --prompt-interactive '<PROMPT>'`")
+  add("- agy: `agy [--model '<MODEL>'] --prompt-interactive '<PROMPT>'`")
+  add("- aider/unsupported: `aider [--model '<MODEL>']` (no startup prompt; deliver the assignment with `hc send` after live-address verification)")
+  add("")
+  add("## Roles, worktrees, and branches")
+  for _, role in ipairs(ROLES) do
+    add(string.format("- %s (%s): worktree %s; branch %s; label herdr.worker-role=%s; %s.",
+      role.label,
+      role.key,
+      shell_quote(role_worktree(ctx, role)),
+      shell_quote(role_branch(ctx, role)),
+      role.key,
+      role.responsibility))
+  end
+  add("")
+  add("Create a new worktree only for a newly authorized worker after checking `git -C " .. shell_quote(ctx.path) .. " worktree list --porcelain` and `git -C <worktree> status --porcelain`. If a path or branch is already in use, preserve it and choose a safe distinct path or stop and report instead of removing/resetting it. Use the user's approved base commit/branch:")
+  add("  git -C " .. shell_quote(ctx.path) .. " worktree add -b " .. shell_quote("<BRANCH>") .. " " .. shell_quote("<WORKTREE_PATH>") .. " " .. shell_quote("<BASE_COMMIT_OR_BRANCH>"))
+  add("")
+  add("## Existing workers, capacity, reuse, and busy queues")
+  add("- Before launching anything, list live project workers: `hc ls --json --label " .. shell_quote("herdr.project=" .. ctx.id) .. " --label herdr.role=worker`. Verify every candidate with `hc get <address> --json`.")
+  add("- A worker is confirmed only when Herdr reports a distinct live address with `state == \"live\"`, matching labels (`herdr.project`, `herdr.role=worker`, `herdr.worker-role`), and matching worktree/agent/model when known.")
+  add("- Count confirmed live workers for this project; never exceed six (6) active workers. If capacity is reached, do not launch another worker; report and queue the request for the user.")
+  add("- Per role, if a live compatible worker already exists: preserve its reported agent/model and worktree changes. If it is idle/ready (not working or blocked), reuse it with `hc send <verified-address> <SINGLE_QUOTED_ASSIGNMENT_TEXT>` while preserving its existing labels; never silently change project/role/worker-role/agent/model labels or interrupt it. If it is working/busy or blocked, queue the assignment and wait for its report via `hc send`; do not interrupt it or launch a duplicate for that role.")
+  add("- If an existing live worker is incompatible, ambiguous, or its worktree is dirty/unsafe, do not relabel, interrupt, or replace it; preserve its changes and ask the user before creating a distinct worker (only while under the six-worker limit).")
+  add("- Give every worker a distinct verified live terminal address; never report two roles as one address.")
+  add("")
+  add("## Launching a new worker")
+  add("Run from the manager terminal with the manager as parent, on the correct machine, in the role worktree, with explicit interactive agent argv and labels. Keep user data in separate quoted arguments. Omit the optional model label when no model is known.")
+  for _, role in ipairs(ROLES) do
+    add("")
+    add(role.label .. " launch template:")
+    add("  " .. role_launch_line(ctx, role))
+  end
+  add("")
+  add("For remote projects keep the `--on` machine argument and remote absolute worktree/project paths; for local projects omit `--on`. Use a unique Herdr-safe name (1-32 characters from a-z, 0-9, -, _) and preserve explicit agent/model arguments. Deliver the concrete assignment through the agent's verified interactive startup prompt interface when supported, or with `hc send <verified-address> <SINGLE_QUOTED_ASSIGNMENT_TEXT>` after the terminal is live and ready. Keep user data as separate quoted arguments, never concatenated into shell syntax.")
+  add("")
+  add("## Worker assignment message template")
+  add("Deliver this as one single-quoted argument (the verified interactive startup prompt for supported agents, or `hc send <verified-address> <SINGLE_QUOTED_ASSIGNMENT_TEXT>` after live-address verification):")
+  add("  You are the <ROLE> worker for project <PROJECT_NAME> (registry ID <PROJECT_ID>) on branch <BRANCH> in worktree <WORKTREE_PATH> on machine <MACHINE>. Assignment ID: <ASSIGNMENT_ID>. Base: <BASE_COMMIT_OR_BRANCH>. Scope: <bounded ownership and acceptance criteria>. Required checks: <checks>. Preserve existing changes. Do not spawn subagents or child processes, run shell background jobs, delegate to other agents, poll, start services, migrate existing background jobs, edit repository policy files, deploy, or merge. Do not change your project/role/worker-role labels. When finished or blocked, report to the manager terminal <MANAGER_ADDRESS> with `hc send <MANAGER_ADDRESS> <SINGLE_QUOTED_REPORT_TEXT>` containing assignment ID, branch, full commit SHA, changed files, exact checks/results, limitations, and blockers. Wait for further assignments instead of exiting.")
+  add("")
+  add("## Explicit identity verification before reporting a worker started")
+  add("1. `hc run --bg --json --outlive-parent ...` returns control immediately with a terminal address in its JSON output; a returned address alone does not prove a live worker.")
+  add("2. Run `hc get <address> --json` and require all of: the exact address matches; `state` is `live`; labels contain `herdr.project=<registry ID>`, `herdr.role=worker`, `herdr.worker-role=<role>`, the expected agent/model when known, and `herdr.worker-persistent=true`; and the reported cwd matches the role worktree.")
+  add("3. Only after this explicit confirmation may you report to the user that the worker started, including its exact live address. If verification fails, the address is missing/finished, or labels/cwd/agent/model mismatch, do NOT report a worker started: preserve evidence and sessions, report the failure to the user, inspect `hc ls --json`/`hc get`, and do not blindly relaunch, kill, or relabel.")
+  add("")
+  add("## Assignment, QA, reporting, and failure steps")
+  add("- Backend and Frontend assignments may run in parallel after authorization, using their own worktrees and distinct live addresses. Give each a bounded assignment, its branch/worktree, exact ownership, checks, and report format.")
+  add("- After Backend and Frontend report completion, assign QA (or follow the user's sequencing) to independently verify both branches and the integrated result. QA must report pass/fail, exact checks/results, defects, and blockers; send defects back to the owning Backend/Frontend worker, then have QA retest. QA makes no implementation edits, commits, PRs, merges, deployments, or service starts.")
+  add("- Require workers to report to the manager with `hc send <manager-address> <SINGLE_QUOTED_REPORT_TEXT>` containing assignment ID, branch, full commit SHA, changed files, exact checks/results, limitations, and blockers. Wait for Herdr report messages without polling; relay progress and decisions to the user.")
+  add("- Failure handling: if an agent exits, refuses, is blocked, does not follow this workflow, has no verifiable live address, has duplicate/mismatched labels, has a dirty/unsafe worktree, exceeds the worker limit, hits remote/auth errors, or disappears: stop that step, preserve all sessions/worktrees/changes, report the exact failure and evidence to the user, and ask for a decision. Never silently replace, relabel, kill, or duplicate a worker; never treat a returned address, a worktree directory, or a message as proof of a live identity.")
+  add("- How to tell when a worker is missing: no live terminal from `hc ls --json --label " .. shell_quote("herdr.project=" .. ctx.id) .. " --label herdr.role=worker` has matching `herdr.worker-role=<role>`; or `hc get <address> --json` fails with not_found, reports `state != \"live\"`/finished, or its address/labels/cwd/agent/model do not match. Verify through Herdr before acting; do not infer from local files.")
+  add("")
+
+  return table.concat(lines, "\n")
+end
+
+M.shell_quote = shell_quote
+M.ROLES = ROLES
+
+return M

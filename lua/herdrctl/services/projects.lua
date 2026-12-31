@@ -7,6 +7,7 @@ local Storage = require("herdrctl.core.storage")
 local U = require("herdrctl.core.util")
 local Normalize = require("herdrctl.core.normalize")
 local Catalog = require("herdrctl.core.agent_catalog")
+local WorkerWorkflow = require("herdrctl.core.worker_workflow")
 
 local M = {}
 
@@ -404,6 +405,38 @@ function M.add(input, cb)
   end, function(err) finish(err) end)
 end
 
+function M.worker_workflow(input, cb)
+  input, cb = U.normalize_args(input, cb)
+  local finish = U.once(cb)
+  U.spawn(function()
+    if type(input) ~= "table" then
+      return finish(E.new("invalid_input", "projects.worker_workflow input must be a table"))
+    end
+    local project_id = U.trim(input.project_id)
+    if type(project_id) ~= "string" or project_id == "" then
+      return finish(E.new("invalid_input", "project_id is required.", { field = "project_id" }))
+    end
+    local store, load_err = load_store()
+    if not store then
+      return finish(load_err)
+    end
+    local project
+    for _, entry in ipairs(store.projects) do
+      if type(entry) == "table" and entry.id == project_id then
+        project = entry
+        break
+      end
+    end
+    if not project then
+      return finish(E.new("not_found", "Project not found: " .. project_id, {
+        field = "project_id",
+        project_id = project_id,
+      }))
+    end
+    finish(nil, { text = WorkerWorkflow.build(project) })
+  end, function(err) finish(err) end)
+end
+
 local function find_live_manager(project_id, cb, project_name)
   cli:json({ "ls", "--json", "--label", "herdr.project=" .. project_id, "--label", "herdr.role=manager" }, function(err, result)
     if err then
@@ -601,7 +634,9 @@ local function run_launch(project_id, input, done)
         end
       end
 
-      local argv = Catalog.build_argv(candidate, model)
+      local workflow_text = WorkerWorkflow.build(project)
+      local prompt = Catalog.supports_prompt(candidate) and workflow_text or nil
+      local argv = Catalog.build_argv(candidate, model, prompt)
       if #argv == 0 then
         return done(E.new("internal_error", "Failed to build the agent launch command."))
       end

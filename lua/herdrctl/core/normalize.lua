@@ -66,6 +66,7 @@ function M.session(raw, opts)
   end
 
   local role = labels["herdr.role"] or raw.role or opts.role
+  local worker_role = labels["herdr.worker-role"] or raw.worker_role
   local project_id = labels["herdr.project"] or raw.project_id or opts.project_id
   local kind = labels["herdr.kind"] or raw.kind or opts.kind
   local agent_kind = labels["herdr.agent"] or raw.agent_kind or raw.agent
@@ -76,11 +77,16 @@ function M.session(raw, opts)
       labels[k] = tostring(v)
     end
     role = role or labels["herdr.role"]
+    worker_role = worker_role or labels["herdr.worker-role"]
     project_id = project_id or labels["herdr.project"]
     kind = kind or labels["herdr.kind"]
     agent = agent or labels["herdr.agent"]
     agent_kind = agent_kind or labels["herdr.agent"]
     model = model or labels["herdr.model"]
+  end
+
+  if worker_role ~= nil then
+    worker_role = tostring(worker_role)
   end
 
   local session = {
@@ -93,6 +99,7 @@ function M.session(raw, opts)
     agent_kind = agent_kind,
     model = model,
     role = role,
+    worker_role = worker_role,
     kind = kind,
     cwd = raw.cwd,
     state = raw.state or "live",

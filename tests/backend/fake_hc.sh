@@ -5,7 +5,8 @@ if [ -n "$FAKE_HC_LOG" ]; then
   {
     printf 'CALL'
     for a in "$@"; do
-      printf '\t%s' "$a"
+      encoded=$(printf '%s' "$a" | base64 | tr -d '\r\n')
+      printf '\t%s' "$encoded"
     done
     printf '\n'
   } >> "$FAKE_HC_LOG"
