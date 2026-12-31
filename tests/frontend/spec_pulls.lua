@@ -278,6 +278,7 @@ test("PRs handle loading, empty, failure, retry and missing service states", fun
   state.pulls = {}
   local ws = h.open_workspace(services, "/tmp/herdr-demo")
   local workspace = require("herdrctl.ui.workspace")
+  local original_pulls = services.pulls
   local original_list = services.pulls.list
   local pending = {}
   services.pulls.list = function(input, cb)
@@ -315,14 +316,25 @@ test("PRs handle loading, empty, failure, retry and missing service states", fun
   h.feed("<Esc>")
   wait_dialog_closed(ws)
 
-  services.pulls = nil
+  -- Inject an empty pulls service so this exercises missing method handling
+  -- even when the real backend module is resolvable on runtimepath.
+  services.pulls = {}
   workspace.open_pulls()
   screen = wait_pulls(ws, { error = true, message = "missing pulls service error" })
   text = dialog_lines(ws)
   h.assert_contains(text, "Error [backend_unavailable]:")
+  h.assert_contains(text, "Backend service 'pulls' does not implement 'list()'")
   h.assert_contains(text, "pulls")
   h.assert_contains(text, "r retry")
   h.assert_true(screen.pulls.error ~= nil)
+  h.assert_equals(ws.last_error.kind, "backend_unavailable")
+  h.assert_equals(ws.last_error.context, "pulls.list")
+  services.pulls = original_pulls
+  h.feed("r")
+  wait_pulls(ws, { list_loaded = true, message = "missing method retry recovers with injected service" })
+  h.assert_contains(dialog_lines(ws), "No pull requests.")
+  h.assert_equals(screen.pulls.error, nil)
+  h.assert_equals(ws.last_error, nil)
 end)
 
 test("PRs ignore stale detail callbacks, close on context switch and reflow on resize", function()
