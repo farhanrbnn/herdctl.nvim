@@ -1,0 +1,476 @@
+local h = require("harness")
+local fixtures = require("fixtures")
+local api = vim.api
+local test = h.test
+
+local function press_j(count)
+  for _ = 1, count or 1 do
+    h.feed("j")
+  end
+end
+
+local function open_root(ws)
+  h.focus_explorer()
+  h.feed("p")
+  h.wait_menu(ws)
+  return ws.actions_menu
+end
+
+local function wait_menu_closed(ws, message)
+  h.wait_for(1000, function()
+    return ws.actions_menu == nil
+  end, message or "actions menu closes")
+end
+
+local function wait_dialog(ws, title)
+  local workspace = require("herdrctl.ui.workspace")
+  h.wait_for(1500, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.dialog ~= nil and current.dialog.title == title
+  end, "dialog " .. title)
+  return workspace.get_state().dialog
+end
+
+test("Actions key is configurable per surface and defaults are preserved", function()
+  local config = require("herdrctl.config")
+  config.reset()
+  h.assert_equals(config.get().transient_timeout_ms, 4000)
+  h.assert_equals(config.get().explorer_width, 40)
+  h.assert_equals(config.get().keys.explorer.actions, "p")
+  h.assert_equals(config.get().keys.tabbar.actions, "p")
+  h.assert_equals(config.get().keys.terminal.actions, "p")
+  h.assert_equals(config.get().keys.explorer.activate, "<CR>")
+  h.assert_equals(config.get().keys.explorer.new_shell, "t")
+  h.assert_equals(config.get().keys.tabbar.focus_terminal, "<C-l>")
+  h.assert_equals(config.get().keys.terminal.focus_explorer, "<C-h>")
+
+  local services, _, calls = fixtures.make()
+  local ws = h.open_workspace(services, "/tmp/herdr-demo", {
+    keys = {
+      explorer = { actions = "X" },
+      tabbar = { actions = "Y" },
+      terminal = { actions = "Z" },
+    },
+  })
+  local workspace = require("herdrctl.ui.workspace")
+  h.assert_equals(config.get().keys.explorer.actions, "X")
+  h.assert_equals(config.get().keys.tabbar.actions, "Y")
+  h.assert_equals(config.get().keys.terminal.actions, "Z")
+  h.assert_true(h.has_buffer_map(ws.explorer_buf, "n", "X"))
+  h.assert_false(h.has_buffer_map(ws.explorer_buf, "n", "p"))
+  h.assert_true(h.has_buffer_map(ws.tabbar_buf, "n", "Y"))
+  h.assert_false(h.has_buffer_map(ws.tabbar_buf, "n", "p"))
+
+  h.focus_explorer()
+  h.feed("X")
+  h.wait_menu(ws)
+  h.feed("<Esc>")
+  wait_menu_closed(ws)
+
+  h.focus_win(ws.tabbar_win)
+  h.feed("Y")
+  h.wait_menu(ws)
+  h.feed("q")
+  wait_menu_closed(ws)
+  h.assert_equals(api.nvim_get_current_win(), ws.tabbar_win)
+
+  workspace.new_shell_tab()
+  h.wait_for(2000, function()
+    return #workspace.get_state().terminals == 1
+  end, "shell opens")
+  ws = workspace.get_state()
+  local tab = ws.terminals[1]
+  h.assert_true(h.has_buffer_map(tab.buf, "n", "Z"))
+  h.assert_false(h.has_buffer_map(tab.buf, "n", "p"))
+  h.assert_false(h.has_buffer_map(tab.buf, "t", "p"))
+  h.assert_false(h.has_buffer_map(tab.buf, "i", "p"))
+  h.focus_win(ws.area_win)
+  vim.cmd("stopinsert")
+  h.feed("Z")
+  h.wait_menu(ws)
+  h.assert_equals(ws.actions_menu.prev_win, ws.area_win)
+  h.feed("<Esc>")
+  wait_menu_closed(ws)
+  h.assert_equals(api.nvim_get_current_win(), ws.area_win)
+  h.assert_true(#fixtures.calls_for(calls, "sessions", "create") == 1)
+end)
+
+test("Actions menu supports keyboard navigation and restores focus on every surface", function()
+  local services = fixtures.make()
+  local ws = h.open_workspace(services, "/tmp/herdr-demo")
+  local workspace = require("herdrctl.ui.workspace")
+  local tabbar = require("herdrctl.ui.tabbar")
+
+  local menu = open_root(ws)
+  h.assert_equals(menu.view, "root")
+  h.assert_equals(menu.title, "Actions - demo on Local")
+  local config = api.nvim_win_get_config(menu.win)
+  h.assert_equals(config.relative, "editor")
+  h.assert_equals(api.nvim_get_current_win(), menu.win)
+  local menu_text = h.menu_text(ws)
+  for _, entry in ipairs({
+    "Switch project...",
+    "Switch machine...",
+    "Register project...",
+    "Add machine...",
+    "Manager setup...",
+    "Attach session...",
+    "Open shell",
+    "Status details",
+    "Help",
+  }) do
+    h.assert_contains(menu_text, entry)
+  end
+  h.assert_equals(menu.active, 1)
+  h.assert_equals(api.nvim_win_get_cursor(menu.win)[1], 1)
+  h.assert_true(h.menu_lines(ws)[1]:sub(1, #"▸ Switch project") == "▸ Switch project")
+
+  h.feed("j")
+  h.assert_equals(ws.actions_menu.active, 2)
+  h.feed("k")
+  h.assert_equals(ws.actions_menu.active, 1)
+  h.feed("<Down>")
+  h.assert_equals(ws.actions_menu.active, 2)
+  h.feed("<Up>")
+  h.assert_equals(ws.actions_menu.active, 1)
+  h.feed("k")
+  h.assert_equals(ws.actions_menu.active, 1, "navigation clamps at the first item")
+  h.feed("j")
+  h.feed("j")
+  h.assert_equals(ws.actions_menu.active, 3)
+  h.feed("k")
+  menu = ws.actions_menu
+  local menu_win = menu.win
+  local menu_buf = menu.buf
+  h.feed("<Esc>")
+  wait_menu_closed(ws)
+  h.assert_true(menu.closed)
+  h.assert_false(api.nvim_win_is_valid(menu_win))
+  h.assert_false(api.nvim_buf_is_valid(menu_buf))
+  h.assert_equals(api.nvim_get_current_win(), ws.explorer_win)
+
+  h.focus_explorer()
+  h.feed("p")
+  h.wait_menu(ws)
+  h.feed("q")
+  wait_menu_closed(ws)
+  h.assert_equals(api.nvim_get_current_win(), ws.explorer_win)
+
+  h.focus_win(ws.tabbar_win)
+  h.feed("p")
+  h.wait_menu(ws)
+  h.assert_equals(ws.actions_menu.prev_win, ws.tabbar_win)
+  h.feed("q")
+  wait_menu_closed(ws)
+  h.assert_equals(api.nvim_get_current_win(), ws.tabbar_win)
+
+  local actions_span = tabbar.actions_span(ws)
+  h.assert_true(actions_span ~= nil)
+  api.nvim_win_set_cursor(ws.tabbar_win, { 1, actions_span.start_col })
+  h.feed("<CR>")
+  h.wait_menu(ws)
+  h.assert_equals(ws.actions_menu.prev_win, ws.tabbar_win)
+  h.feed("<Esc>")
+  wait_menu_closed(ws)
+  h.assert_equals(api.nvim_get_current_win(), ws.tabbar_win)
+
+  workspace.new_shell_tab()
+  h.wait_for(2000, function()
+    return #workspace.get_state().terminals == 1
+  end, "shell opens")
+  ws = workspace.get_state()
+  local tab = ws.terminals[1]
+  h.assert_true(h.has_buffer_map(tab.buf, "n", "p"))
+  h.assert_false(h.has_buffer_map(tab.buf, "t", "p"), "terminal input mode must stay untouched")
+  h.assert_false(h.has_buffer_map(tab.buf, "i", "p"))
+  h.focus_win(ws.area_win)
+  vim.cmd("stopinsert")
+  h.feed("p")
+  h.wait_menu(ws)
+  h.assert_equals(ws.actions_menu.prev_win, ws.area_win)
+  h.assert_equals(api.nvim_get_current_win(), ws.actions_menu.win)
+  h.feed("<Esc>")
+  wait_menu_closed(ws)
+  h.assert_equals(api.nvim_get_current_win(), ws.area_win)
+end)
+
+test("Actions root entries open dialogs, shell, status details, and help", function()
+  local services = fixtures.make()
+  local ws = h.open_workspace(services, "/tmp/herdr-demo")
+  local workspace = require("herdrctl.ui.workspace")
+
+  open_root(ws)
+  press_j(2)
+  h.feed("<CR>")
+  local dialog = wait_dialog(ws, "Register project")
+  h.assert_equals(ws.actions_menu, nil)
+  h.assert_equals(dialog.prev_win, ws.explorer_win)
+  dialog:cancel()
+  h.wait_for(500, function() return ws.dialog == nil end, "project dialog closes")
+  h.assert_equals(api.nvim_get_current_win(), ws.explorer_win)
+
+  open_root(ws)
+  press_j(3)
+  h.feed("<CR>")
+  dialog = wait_dialog(ws, "Add machine")
+  dialog:cancel()
+  h.wait_for(500, function() return ws.dialog == nil end, "machine dialog closes")
+  h.assert_equals(api.nvim_get_current_win(), ws.explorer_win)
+
+  open_root(ws)
+  press_j(4)
+  h.feed("<CR>")
+  dialog = wait_dialog(ws, "Manager setup")
+  h.wait_for(1000, function()
+    return dialog.values.agents_status == "2 installed"
+  end, "manager setup detects agents")
+  dialog:cancel()
+  h.wait_for(500, function() return ws.dialog == nil end, "manager dialog closes")
+  h.assert_equals(api.nvim_get_current_win(), ws.explorer_win)
+
+  open_root(ws)
+  press_j(6)
+  h.feed("<CR>")
+  h.wait_for(2000, function()
+    local current = workspace.get_state()
+    return current ~= nil and #current.terminals == 1
+  end, "Open shell action starts terminal")
+  h.assert_equals(ws.actions_menu, nil)
+  h.assert_equals(ws.terminals[1].title, "shell")
+  h.focus_explorer()
+
+  open_root(ws)
+  press_j(7)
+  h.feed("<CR>")
+  dialog = wait_dialog(ws, "Status details")
+  local details = table.concat(api.nvim_buf_get_lines(dialog.buf, 0, -1, false), "\n")
+  h.assert_contains(details, "Selected project: demo (/tmp/herdr-demo)")
+  h.assert_contains(details, "Selected machine: Local (local, connected)")
+  h.assert_contains(details, "Active session: shell (shell, running)")
+  h.assert_contains(details, "[ Close ]")
+  h.feed("<Esc>")
+  h.wait_for(500, function() return ws.dialog == nil end, "status details closes with escape")
+  h.assert_equals(api.nvim_get_current_win(), ws.explorer_win)
+
+  open_root(ws)
+  press_j(8)
+  h.feed("<CR>")
+  dialog = wait_dialog(ws, "Herdr workspace keys")
+  local help = table.concat(api.nvim_buf_get_lines(dialog.buf, 0, -1, false), "\n")
+  h.assert_contains(help, "Actions:")
+  h.assert_contains(help, "p opens menu")
+  h.assert_contains(help, "Status details")
+  dialog:close()
+  h.wait_for(500, function() return ws.dialog == nil end, "help closes")
+  h.assert_equals(api.nvim_get_current_win(), ws.explorer_win)
+end)
+
+test("Switch project and Switch machine submenus scope entries and select", function()
+  local services, state = fixtures.make()
+  local ws = h.open_workspace(services, "/tmp/herdr-demo")
+  local workspace = require("herdrctl.ui.workspace")
+
+  local menu = open_root(ws)
+  h.feed("<CR>")
+  h.wait_for(500, function()
+    return ws.actions_menu ~= nil and ws.actions_menu.view == "project"
+  end, "project submenu opens")
+  menu = ws.actions_menu
+  h.assert_equals(menu.title, "Switch project - Local")
+  h.assert_contains(h.menu_text(ws), "demo (current)")
+  h.assert_contains(h.menu_text(ws), "other")
+  h.assert_equals(h.menu_text(ws):find("remote", 1, true), nil,
+    "projects from other machines must not appear")
+  h.assert_equals(menu.active, 1, "current project is initially selected")
+  h.assert_true(h.menu_lines(ws)[1]:find("▸ demo (current)", 1, true) ~= nil)
+  h.feed("j")
+  h.feed("<CR>")
+  wait_menu_closed(ws)
+  h.wait_for(1500, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.selected_project_id == "p-other"
+      and not current.loading.workers
+  end, "project switch completes")
+  ws = workspace.get_state()
+  h.assert_equals(api.nvim_get_current_win(), ws.explorer_win)
+  h.assert_contains(h.explorer_text(ws), "other")
+  h.assert_contains(h.explorer_text(ws), "worker-3")
+  h.assert_equals(h.explorer_text(ws):find("demo manager", 1, true), nil)
+  h.assert_contains(h.transient_text(ws), "Project: other")
+
+  open_root(ws)
+  h.feed("<CR>")
+  h.wait_for(500, function()
+    return ws.actions_menu ~= nil and ws.actions_menu.view == "project"
+  end, "project submenu reopens")
+  h.assert_equals(ws.actions_menu.active, 2)
+  h.feed("<Esc>")
+  wait_menu_closed(ws)
+
+  open_root(ws)
+  h.feed("j")
+  h.feed("<CR>")
+  h.wait_for(500, function()
+    return ws.actions_menu ~= nil and ws.actions_menu.view == "machine"
+  end, "machine submenu opens")
+  menu = ws.actions_menu
+  h.assert_equals(menu.title, "Switch machine")
+  local text = h.menu_text(ws)
+  h.assert_contains(text, "Local · local · connected (current)")
+  h.assert_contains(text, "prod · ssh · offline")
+  h.assert_equals(menu.active, 1, "current machine is initially selected")
+  h.feed("j")
+  h.feed("<CR>")
+  wait_menu_closed(ws)
+  h.wait_for(2000, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.selected_machine_id == "prod"
+      and current.selected_project_id == "p-remote"
+      and not current.loading.projects
+      and not current.loading.workers
+      and not current.loading.sessions
+  end, "machine switch completes")
+  ws = workspace.get_state()
+  h.assert_equals(api.nvim_get_current_win(), ws.explorer_win)
+  h.assert_contains(h.explorer_text(ws), "remote")
+  h.assert_contains(h.explorer_text(ws), "prod")
+  h.assert_contains(h.transient_text(ws), "Machine: prod")
+  h.assert_true(#state.machines == 2)
+end)
+
+test("Attach session loads fresh machine-scoped sessions including unrelated roles", function()
+  local services, state, calls = fixtures.make()
+  local ws = h.open_workspace(services, "/tmp/herdr-demo")
+  local workspace = require("herdrctl.ui.workspace")
+
+  open_root(ws)
+  press_j(5)
+  h.feed("<CR>")
+  h.wait_for(1500, function()
+    return ws.actions_menu ~= nil and ws.actions_menu.view == "session"
+      and ws.actions_menu.session_loading == false
+  end, "session list loads")
+  local menu = ws.actions_menu
+  h.assert_equals(menu.title, "Attach session - Local")
+  local text = h.menu_text(ws)
+  h.assert_contains(text, "demo manager · manager · working")
+  h.assert_contains(text, "worker-1 · worker · working")
+  h.assert_contains(text, "old shell · shell · idle")
+  local session_calls = fixtures.calls_for(calls, "sessions", "list")
+  h.assert_equals(session_calls[#session_calls].input, { machine_id = "local" })
+  local first_count = #session_calls
+  h.feed("<Esc>")
+  wait_menu_closed(ws)
+
+  table.insert(state.sessions, {
+    id = "t-review",
+    address = "t-review",
+    name = "review bot",
+    title = "review bot",
+    kind = "reviewer",
+    role = "reviewer",
+    status = "idle",
+    machine_id = "local",
+    persistent = true,
+    labels = { ["herdr.kind"] = "reviewer" },
+  })
+  open_root(ws)
+  press_j(5)
+  h.feed("<CR>")
+  h.wait_for(1500, function()
+    return ws.actions_menu ~= nil and ws.actions_menu.view == "session"
+      and ws.actions_menu.session_loading == false
+  end, "fresh session list loads")
+  session_calls = fixtures.calls_for(calls, "sessions", "list")
+  h.assert_equals(#session_calls, first_count + 1, "opening Attach session must call sessions.list again")
+  h.assert_equals(session_calls[#session_calls].input, { machine_id = "local" })
+  text = h.menu_text(ws)
+  h.assert_contains(text, "review bot · reviewer · idle")
+  h.assert_contains(text, "old shell · shell · idle")
+  h.feed("j")
+  h.feed("j")
+  h.feed("<CR>")
+  h.wait_for(2000, function()
+    local current = workspace.get_state()
+    return current ~= nil and #current.terminals == 1 and current.actions_menu == nil
+  end, "session attaches from menu")
+  ws = workspace.get_state()
+  h.assert_equals(ws.terminals[1].session_id, "t-old-shell")
+  h.assert_equals(api.nvim_get_current_win(), ws.area_win)
+
+  h.focus_explorer()
+  open_root(ws)
+  press_j(5)
+  h.feed("<CR>")
+  h.wait_for(1500, function()
+    return ws.actions_menu ~= nil and ws.actions_menu.view == "session"
+      and ws.actions_menu.session_loading == false
+  end, "session list reopens with attached marker")
+  text = h.menu_text(ws)
+  h.assert_contains(text, "old shell · shell · idle (attached)")
+  h.assert_contains(text, "demo manager · manager · working")
+  session_calls = fixtures.calls_for(calls, "sessions", "list")
+  h.assert_equals(session_calls[#session_calls].input, { machine_id = "local" })
+  h.feed("<Esc>")
+  wait_menu_closed(ws)
+  h.assert_equals(#ws.terminals, 1, "attaching from the menu must not duplicate tabs")
+end)
+
+test("Attach session warns about offline and login-required machines with no sessions", function()
+  local services, state, calls = fixtures.make()
+  state.machines[2].state = "offline"
+  state.machines[2].status = "offline"
+  state.machines[2].why = "SSH connection refused"
+  local ws = h.open_workspace(services, "/tmp/herdr-demo")
+  local workspace = require("herdrctl.ui.workspace")
+  workspace.select_machine("prod")
+  h.wait_for(2000, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.selected_machine_id == "prod"
+      and current.selected_project_id == "p-remote"
+      and not current.loading.projects
+      and not current.loading.workers
+      and not current.loading.sessions
+  end, "offline machine selected")
+  ws = workspace.get_state()
+
+  open_root(ws)
+  press_j(5)
+  h.feed("<CR>")
+  h.wait_for(1500, function()
+    return ws.actions_menu ~= nil and ws.actions_menu.view == "session"
+      and ws.actions_menu.session_loading == false
+  end, "offline session list loads")
+  h.assert_equals(ws.actions_menu.title, "Attach session - prod")
+  local text = h.menu_text(ws)
+  h.assert_contains(text, "(no sessions on prod - prod offline: SSH connection refused)")
+  local session_calls = fixtures.calls_for(calls, "sessions", "list")
+  h.assert_equals(session_calls[#session_calls].input, { machine_id = "prod" })
+  h.feed("j")
+  h.feed("<CR>")
+  h.assert_true(ws.actions_menu ~= nil, "disabled warning item must not activate or close the menu")
+  h.feed("<Esc>")
+  wait_menu_closed(ws)
+
+  local prod = nil
+  for _, machine in ipairs(ws.machines) do
+    if machine.id == "prod" then
+      prod = machine
+      break
+    end
+  end
+  h.assert_true(prod ~= nil)
+  prod.raw.state = "needs_login"
+  prod.raw.status = "needs_login"
+  prod.raw.why = nil
+  prod.raw.interactive = { description = "Run hc machine login prod" }
+  open_root(ws)
+  press_j(5)
+  h.feed("<CR>")
+  h.wait_for(1500, function()
+    return ws.actions_menu ~= nil and ws.actions_menu.view == "session"
+      and ws.actions_menu.session_loading == false
+  end, "login-required session list loads")
+  text = h.menu_text(ws)
+  h.assert_contains(text, "(no sessions on prod - prod needs_login: Run hc machine login prod)")
+end)

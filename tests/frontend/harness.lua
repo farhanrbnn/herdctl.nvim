@@ -5,6 +5,8 @@ local M = {}
 local tests = {}
 local original_notify = vim.notify
 local original_env = vim.env.HERDR_NVIM
+local original_columns = vim.o.columns
+local original_lines = vim.o.lines
 
 function M.test(name, fn)
   table.insert(tests, { name = name, fn = fn })
@@ -108,6 +110,40 @@ end
 
 function M.explorer_text(ws)
   return table.concat(ws.explorer_lines or {}, "\n")
+end
+
+function M.transient_text(ws)
+  if ws and ws.transient_buf and api.nvim_buf_is_valid(ws.transient_buf) then
+    return table.concat(api.nvim_buf_get_lines(ws.transient_buf, 0, -1, false), "\n")
+  end
+  return ""
+end
+
+function M.menu_lines(ws)
+  local menu = ws and ws.actions_menu
+  if menu and menu.buf and api.nvim_buf_is_valid(menu.buf) then
+    return api.nvim_buf_get_lines(menu.buf, 0, -1, false)
+  end
+  return {}
+end
+
+function M.menu_text(ws)
+  return table.concat(M.menu_lines(ws), "\n")
+end
+
+function M.wait_menu(ws, timeout)
+  M.wait_for(timeout or 1000, function()
+    return ws ~= nil and ws.actions_menu ~= nil and not ws.actions_menu.closed
+      and ws.actions_menu.win ~= nil and api.nvim_win_is_valid(ws.actions_menu.win)
+  end, "actions menu opens")
+  return ws.actions_menu
+end
+
+function M.open_actions_from(win)
+  if win and api.nvim_win_is_valid(win) then
+    api.nvim_set_current_win(win)
+  end
+  M.feed("p")
 end
 
 function M.has_buffer_map(buf, mode, lhs)
@@ -226,6 +262,8 @@ function M.reset_editor()
   if ok_config and config.reset then
     config.reset()
   end
+  vim.o.columns = original_columns
+  vim.o.lines = original_lines
 end
 
 function M.run()

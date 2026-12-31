@@ -29,6 +29,12 @@ return {
       -- explorer_width = 40,
       -- notify_errors = true,
       -- auto_insert_terminal = true,
+      -- transient_timeout_ms = 4000,
+      -- keys = {
+      --   explorer = { actions = "p" },
+      --   tabbar = { actions = "p" },
+      --   terminal = { actions = "p" }, -- normal mode only; input stays untouched
+      -- },
       -- services = { machines = ..., projects = ..., agents = ..., sessions = ... },
     },
     config = function(_, opts)

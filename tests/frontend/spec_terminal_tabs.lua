@@ -13,6 +13,16 @@ local function wait_output(buf, needle, timeout_ms)
   end, "terminal output " .. needle)
 end
 
+local function activate_agent_meta(ws, needle)
+  local line = h.move_explorer_cursor(ws, needle)
+  h.assert_true(ws.explorer_rows[line] ~= nil and ws.explorer_rows[line].type == "agent",
+    "first agent line must map to the agent row")
+  h.assert_true(ws.explorer_rows[line + 1] ~= nil and ws.explorer_rows[line + 1].type == "agent",
+    "second agent line must map to the same agent row")
+  api.nvim_win_set_cursor(ws.explorer_win, { line + 1, 0 })
+  h.feed("<CR>")
+end
+
 test("multiple shell tabs start terminals, switch tabs, and detach on close", function()
   local services, state, calls = fixtures.make()
   local ws = h.open_workspace(services, "/tmp/herdr-demo")
@@ -31,7 +41,10 @@ test("multiple shell tabs start terminals, switch tabs, and detach on close", fu
   h.assert_equals(vim.bo[first.buf].buftype, "terminal")
   h.assert_equals(api.nvim_win_get_buf(ws.area_win), first.buf)
   h.assert_contains(ws.tabbar_line, "[1] shell*")
-  h.assert_contains(h.explorer_text(ws), "1 shell")
+  h.assert_contains(ws.tabbar_line, "[+]")
+  h.assert_contains(ws.tabbar_line, "Actions")
+  h.assert_equals(h.explorer_text(ws):find("shell", 1, true), nil,
+    "sidebar only lists selected project agents, not terminal tabs")
   wait_output(first.buf, "herdr-ready")
 
   h.focus_explorer()
@@ -47,6 +60,7 @@ test("multiple shell tabs start terminals, switch tabs, and detach on close", fu
   h.assert_equals(api.nvim_win_get_buf(ws.area_win), second.buf)
   h.assert_contains(ws.tabbar_line, "[1] shell  [2] shell*")
   h.assert_contains(ws.tabbar_line, "[+]")
+  h.assert_contains(ws.tabbar_line, "Actions")
 
   local create_calls = fixtures.calls_for(calls, "sessions", "create")
   h.assert_equals(#create_calls, 2)
@@ -95,7 +109,8 @@ test("multiple shell tabs start terminals, switch tabs, and detach on close", fu
   ws = workspace.get_state()
   h.assert_equals(ws.active_terminal_id, nil)
   h.assert_equals(api.nvim_win_get_buf(ws.area_win), ws.placeholder_buf)
-  h.assert_contains(ws.tabbar_line, "New shell tab")
+  h.assert_equals(ws.tabbar_line, "[+]  Actions")
+  h.assert_contains(table.concat(api.nvim_buf_get_lines(ws.placeholder_buf, 0, -1, false), "\n"), "new shell tab")
   detach_calls = fixtures.calls_for(calls, "sessions", "detach")
   h.assert_equals(#detach_calls, 2)
   h.assert_equals(detach_calls[2].input.id, "t-shell-1")
@@ -114,7 +129,7 @@ test("selecting agents and sessions attaches terminals without duplicates", func
   local ws = h.open_workspace(services, "/tmp/herdr-demo")
   local workspace = require("herdrctl.ui.workspace")
 
-  h.activate_explorer_line(ws, "[codex] worker-1")
+  activate_agent_meta(ws, "worker-1")
   h.wait_for(2000, function()
     local current = workspace.get_state()
     return current ~= nil and #current.terminals == 1 and not current.loading.sessions
@@ -133,7 +148,7 @@ test("selecting agents and sessions attaches terminals without duplicates", func
   end
   h.assert_equals(worker_attaches, 1)
 
-  h.activate_explorer_line(ws, "[codex] worker-1")
+  h.activate_explorer_line(ws, "worker-1")
   h.wait_pending(120)
   h.assert_equals(#workspace.get_state().terminals, 1, "same agent must not open a duplicate tab")
   attach_calls = fixtures.calls_for(calls, "sessions", "attach_info")
@@ -144,8 +159,9 @@ test("selecting agents and sessions attaches terminals without duplicates", func
     end
   end
   h.assert_equals(worker_attaches, 1, "existing terminal should be focused without re-attaching")
+  h.assert_contains(h.explorer_text(ws), "▸ worker-1")
 
-  h.activate_explorer_line(ws, "[manager] demo manager (working)")
+  h.activate_explorer_line(ws, "demo manager")
   h.wait_for(2000, function()
     local current = workspace.get_state()
     return current ~= nil and #current.terminals == 2
@@ -155,6 +171,7 @@ test("selecting agents and sessions attaches terminals without duplicates", func
   h.assert_equals(manager_tab.session_id, "t-manager")
   h.assert_equals(manager_tab.title, "demo manager")
   h.assert_equals(ws.active_terminal_id, manager_tab.id)
+  h.assert_contains(h.explorer_text(ws), "▸ demo manager")
   local manager_attach = false
   for _, call in ipairs(fixtures.calls_for(calls, "sessions", "attach_info")) do
     if call.input.id == "t-manager" then
@@ -163,16 +180,45 @@ test("selecting agents and sessions attaches terminals without duplicates", func
   end
   h.assert_true(manager_attach)
 
-  h.activate_explorer_line(ws, "[shell] old shell (idle)")
+  h.focus_explorer()
+  h.feed("p")
+  h.wait_menu(ws)
+  h.assert_contains(h.menu_text(ws), "Attach session")
+  for _ = 1, 5 do
+    h.feed("j")
+  end
+  h.feed("<CR>")
+  h.wait_for(1500, function()
+    return ws.actions_menu ~= nil and ws.actions_menu.view == "session"
+      and ws.actions_menu.session_loading == false
+  end, "attach session list loads")
+  local menu_text = h.menu_text(ws)
+  h.assert_contains(menu_text, "old shell · shell · idle")
+  h.assert_contains(menu_text, "demo manager · manager · working (attached)")
+  h.assert_contains(menu_text, "worker-1 · worker · working (attached)")
+  h.feed("j")
+  h.feed("j")
+  h.feed("<CR>")
   h.wait_for(2000, function()
     local current = workspace.get_state()
-    return current ~= nil and #current.terminals == 3
-  end, "shell session attaches")
+    return current ~= nil and #current.terminals == 3 and current.actions_menu == nil
+  end, "shell session attaches from the actions menu")
   ws = workspace.get_state()
   h.assert_equals(ws.terminals[3].session_id, "t-old-shell")
   h.assert_equals(ws.terminals[3].title, "old shell")
-  h.assert_contains(ws.tabbar_line, "[1] worker-1  [2] demo manager")
-  h.assert_contains(ws.tabbar_line, "[3] old shell*")
+  h.assert_contains(ws.tabbar_line, "[3]")
+  h.assert_contains(ws.tabbar_line, "@?")
+  h.assert_contains(ws.tabbar_line, "Actions")
+  local tabbar = require("herdrctl.ui.tabbar")
+  local active_span = nil
+  for _, span in ipairs(ws.tabbar_spans) do
+    if span.type == "terminal" and span.id == ws.active_terminal_id then
+      active_span = span
+      break
+    end
+  end
+  h.assert_true(active_span ~= nil, "active terminal tab must remain visible in the tab bar")
+  h.assert_true(tabbar.actions_span(ws) ~= nil, "Actions entry must remain visible")
 end)
 
 test("closing the workspace detaches attachments and preserves persistent sessions", function()
@@ -188,7 +234,7 @@ test("closing the workspace detaches attachments and preserves persistent sessio
     return current ~= nil and #current.terminals == 1
   end, "shell tab opens")
   ws = workspace.get_state()
-  h.activate_explorer_line(ws, "[codex] demo manager gpt-5")
+  h.activate_explorer_line(ws, "demo manager")
   h.wait_for(2000, function()
     local current = workspace.get_state()
     return current ~= nil and #current.terminals == 2
@@ -221,11 +267,22 @@ test("closing the workspace detaches attachments and preserves persistent sessio
   end, "workspace reopens")
   ws = workspace.get_state()
   h.wait_loaded(ws)
-  h.assert_contains(h.explorer_text(ws), "old shell")
-  h.assert_contains(h.explorer_text(ws), "demo manager")
-  h.assert_contains(h.explorer_text(ws), "shell")
+  local sidebar = h.explorer_text(ws)
+  h.assert_contains(sidebar, "demo manager")
+  h.assert_contains(sidebar, "worker-1")
+  h.assert_contains(sidebar, "worker-2")
+  h.assert_equals(sidebar:find("old shell", 1, true), nil,
+    "unrelated shell session must not be attributed to the selected project")
   h.assert_true(#ws.sessions >= 4)
-  h.activate_explorer_line(ws, "[shell] old shell (idle)")
+  local old_shell = nil
+  for _, session in ipairs(ws.sessions) do
+    if session.id == "t-old-shell" then
+      old_shell = session
+      break
+    end
+  end
+  h.assert_true(old_shell ~= nil)
+  workspace.open_session_tab(old_shell, { focus = true, insert = true })
   h.wait_for(2000, function()
     local current = workspace.get_state()
     return current ~= nil and #current.terminals == 1
@@ -236,7 +293,7 @@ test("closing the workspace detaches attachments and preserves persistent sessio
   h.assert_true(vim.deep_equal(state.sessions, sessions_before))
 end)
 
-test("terminal process exit updates status and keeps tab closable", function()
+test("terminal process exit updates tab status and keeps tab closable", function()
   local services, state, calls = fixtures.make()
   local original_attach = services.sessions.attach_info
   services.sessions.attach_info = function(input, cb)
@@ -262,8 +319,12 @@ test("terminal process exit updates status and keeps tab closable", function()
   local tab = ws.terminals[1]
   h.assert_equals(tab.status, "exited")
   h.assert_equals(tab.session_id, "t-shell-1")
-  h.assert_contains(h.explorer_text(ws), "[exited]")
   h.assert_contains(ws.tabbar_line, "[1] shell*")
+  h.assert_contains(ws.tabbar_line, "Actions")
+  local details = workspace.open_status_details()
+  local detail_text = table.concat(api.nvim_buf_get_lines(details.buf, 0, -1, false), "\n")
+  h.assert_contains(detail_text, "Active session: shell (shell, exited)")
+  details:close()
   h.focus_explorer()
   h.feed("x")
   h.wait_for(1000, function()

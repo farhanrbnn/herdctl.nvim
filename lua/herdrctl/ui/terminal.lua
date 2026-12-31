@@ -28,6 +28,9 @@ local function bind_terminal_maps(buf)
   map(keys.focus_explorer, function()
     require("herdrctl.ui.workspace").focus_explorer()
   end, "Herdr: focus explorer")
+  map(keys.actions, function()
+    require("herdrctl.ui.workspace").open_actions_menu()
+  end, "Herdr: actions menu")
 end
 
 local function resolve_command(session)
@@ -64,14 +67,17 @@ local function resolve_cwd(ws, session)
   return nil
 end
 
-function M.find_by_session(ws, session_id)
+function M.find_by_session(ws, session_id, machine_id)
   if not session_id then
     return nil
   end
   local wanted = tostring(session_id)
   for _, tab in ipairs(ws.terminals or {}) do
     if tab.session_id and tostring(tab.session_id) == wanted then
-      return tab
+      if machine_id == nil or tab.machine_id == nil
+          or tostring(tab.machine_id) == tostring(machine_id) then
+        return tab
+      end
     end
   end
   return nil
@@ -82,7 +88,7 @@ function M.open(ws, session, opts)
   if not ws or not ws.area_win or not api.nvim_win_is_valid(ws.area_win) then
     return nil, { kind = "workspace_closed", message = "Workspace window is not available" }
   end
-  local existing = M.find_by_session(ws, session.id)
+  local existing = M.find_by_session(ws, session.id, session.machine_id)
   if existing and api.nvim_buf_is_valid(existing.buf) then
     return existing, nil, true
   end
@@ -164,6 +170,8 @@ function M.open(ws, session, opts)
     cwd = cwd,
     command = command,
     machine_id = session.machine_id,
+    project_id = session.project_id,
+    project_name = session.project_name,
     session = session,
   }
   table.insert(ws.terminals, tab)

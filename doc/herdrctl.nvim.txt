@@ -68,6 +68,9 @@ spec file), then run `:Lazy sync` or restart Neovim to install (see
         -- explorer_width = 40,
         -- notify_errors = true,
         -- auto_insert_terminal = true,
+        -- transient_timeout_ms = 4000,
+        -- keys = { explorer = { actions = "p" }, tabbar = { actions = "p" },
+        --          terminal = { actions = "p" } },
       },
       config = function(_, opts)
         require("herdrctl").setup(opts)
@@ -126,8 +129,9 @@ from Neovim cwd; existing requested paths are resolved to real paths for
 matching. With no argument, cwd is used. If the path matches a registered
 project (selected-machine bonus, then exact over ancestor; ties keep the
 first registry entry, with no longest-prefix guarantee), it is selected;
-otherwise the explorer marks it unregistered and the Register project dialog
-is prefilled with it.
+otherwise the sidebar shows the basename with `Not registered` and
+`Press a to register`, a transient warning appears near the terminal, and the
+Register project dialog is prefilled with it.
 
                                                                     *:Herdr*
 :Herdr [path]   Open or focus the singleton workspace tabpage for [path]
@@ -145,22 +149,61 @@ is prefilled with it.
 5. WORKSPACE AND NAVIGATION                             *herdrctl-workspace*
 
 The workspace is one dedicated tabpage:
-- Left explorer: Machines, Projects (selected machine), Agents (manager and
-  workers for the selected project), Terminals (open attachment tabs),
-  Sessions (live sessions for the selected machine), and Status/Error footer.
-- Right top: terminal tab bar with numbered tabs, `*` active marker, `[+]`.
+- Left sidebar (explorer_width, default 40): selected project name (Title),
+  muted machine label (Comment), and only that project's manager/workers.
+  Each agent is two lines: focus marker `▸ ` plus name, then
+  `status · kind [· model]`. The focused row uses the Visual line highlight;
+  marker Special, name Title, status native Diagnostic*, kind/model Comment.
+  Either line of an agent row activates that agent. Empty states: an
+  unregistered folder shows basename, machine, `Not registered`, and
+  `Press a to register`; a project with no agents shows `No agents yet` and
+  `Press m for manager` (`Loading agents...` while loading); no project shows
+  `No project selected` and `Press p for Actions`.
+- Right top: one-line responsive tab bar with numbered tabs, `*` active
+  marker, `[+]`, and a visible `Actions` entry. It keeps `[+]` and `Actions`
+  visible, prioritizes the active tab, and clips/hides tab labels as needed.
+  Active attachment context tags: `@<machine label>` on a different machine,
+  `@<project>` for a known different project, or `@?` when project identity is
+  unknown while a project is selected. Unknown sessions are never attributed
+  to the selected project.
 - Right bottom: active native terminal buffer (hc attach) or placeholder.
+- Transient toast: single-line non-focusable rounded float anchored
+  bottom-right of the terminal area using native Diagnostic* highlights; hides
+  after transient_timeout_ms (default 4000). Errors still show transiently when
+  notify_errors=false; full details stay in Actions → Status details.
+- Actions menu: floating keyboard menu opened by p in sidebar, tab bar, or
+  terminal normal mode (or by activating the tab bar Actions entry). Keys:
+  j/k or arrows move, <CR> choose, <Esc>/q close; focus returns to the
+  originating window. Terminal input keys are untouched. Root entries:
+  Switch project (projects on selected machine, current marked `(current)`),
+  Switch machine (all machines with kind/status), Register project,
+  Add machine, Manager setup, Attach session (fresh
+  sessions.list({ machine_id = selected.id }) for all machine sessions
+  including shells; existing tabs marked `(attached)`; empty list warns about
+  offline/login state and why), Open shell, Status details, Help.
+
+Example at 80 columns (sidebar 40, terminal area/tab bar 39):
+  sidebar:  demo / Local / blank / `▸ demo manager` /
+            `  working · codex · gpt-5` / `  worker-1` / ...
+  tab bar:  [1] wor~ [2] old~ [3] dem~* [+] Actions
+  toast:    Opened terminal tab: demo manager
+At 120 columns the sidebar stays 40 columns while the terminal area/tab bar
+expand to 79 columns and full labels show:
+  [1] worker-1  [2] old shell  [3] demo manager*  [+]  Actions
 
 Data refreshes on open, machine/project selection, actions, and `r`; there is
-no background polling. Agent display statuses normalize backend values:
+no background polling. Agent statuses normalize backend values:
 `done`/`completed` -> `complete`, `blocked` -> `needs approval`, plus
-`working`, `idle`, `exited`, etc. Loading states appear in the footer; errors
-show `Error [kind]: message` plus `Hint:`/`Run:` when supplied by the backend
-and also call `vim.notify` at ERROR level unless `notify_errors = false`.
-Errors never close the workspace.
+`working`, `idle`, `exited`, etc. Loading and action feedback appear
+transiently; full errors (kind/message/context/field/hint/Run/Login/
+Interactive) and machine guidance live in Actions → Status details. Errors
+also call `vim.notify` at ERROR level unless `notify_errors = false`; errors
+never close the workspace. Switching project/machine clears stale rows and
+ignores delayed old responses, including when clearing the project selection.
 
-Explorer keys (buffer-local):
-  <CR>          activate item/action under cursor
+Sidebar keys (buffer-local):
+  <CR>          activate agent row under cursor (either line)
+  p             Actions menu
   j / k         standard cursor movement
   A             Add machine dialog
   a             Register project dialog
@@ -174,22 +217,25 @@ Explorer keys (buffer-local):
   q             close workspace (:HerdrClose)
 
 Tab bar keys (buffer-local):
-  <CR>          open tab/action under cursor
+  <CR>          open tab, `[+]`, or Actions entry under cursor
+  p             Actions menu
   <Tab>/<S-Tab> switch active terminal tab
-  <C-h>         focus explorer
+  <C-h>         focus sidebar
   <C-l>         focus terminal
-  t             new shell tab
+  t             new shell tab (or Actions -> Open shell)
   x             close active terminal tab
   q             close workspace
 
 Terminal buffer normal-mode keys (buffer-local):
   <Tab>/<S-Tab> switch active terminal tab
-  <C-h>         focus explorer
+  <C-h>         focus sidebar
+  p             Actions menu
 
-Terminal insert mode sends keys to the program. <C-\><C-n> is Neovim's
-terminal-normal mode escape inside the local buffer; it is distinct from hc
-attach's own detach key (`attach.detach_key = "ctrl+\\"`). Closing the local
-attachment tab/buffer or workspace detaches; persistent sessions remain alive.
+Terminal insert mode sends keys to the program (p included). <C-\><C-n> is
+Neovim's terminal-normal mode escape inside the local buffer; it is distinct
+from hc attach's own detach key (`attach.detach_key = "ctrl+\\"`). Closing the
+local attachment tab/buffer or workspace detaches; persistent sessions remain
+alive.
 
 ================================================================================
 6. DIALOGS                                                 *herdrctl-dialogs*
@@ -210,7 +256,16 @@ Dialogs:
 - Manager setup: Project, Agents detection status, optional existing
   Manager, Agent select (installed only), Model text; calls
   `projects.launch_manager`. Shows Hint/Run for interactive login errors.
+- Status details (Actions -> Status details): read-only Close-only float
+  listing Selected project, Selected machine (kind/state), Machine
+  reason/action/help when supplied, Agents, Status, separate Active
+  session/address/machine/project, and full last error
+  kind/message/context/field/hint/Run/Login/Interactive. Works with
+  notify_errors=false; q/<Esc>/s or Close closes it.
 - Help: key reference and persistence reminder.
+
+Form errors stay in the dialog with Hint/Run; workspace-level errors also
+appear transiently near the terminal and remain in Status details.
 
 ================================================================================
 7. MACHINES                                                 *herdrctl-machines*
@@ -236,9 +291,13 @@ input. Existing machines needing login can use `hc machine login <label>`.
 Editing/removing/disabling SSH profiles is left to `hc`/outside the UI. SSH
 machines and terminals are owned by Herdr Core.
 
-Selecting a machine row reloads projects and sessions for that machine and
-shows `Machine: <label>`; remote project validation, agent detection, manager
-launch, and shell creation use `hc --on <machine>` where supported.
+Select a machine from Actions -> Switch machine (all machines with
+kind/status, current marked `(current)`). Switching clears stale rows,
+invalidates pending requests, reloads projects and sessions for that machine,
+and shows `Machine: <label>` transiently; remote project validation, agent
+detection, manager launch, and shell creation use `hc --on <machine>` where
+supported. Existing terminal attachments stay alive; their compact `@tag`
+and Status details active context update separately from the selection.
 
 ================================================================================
 8. PROJECTS                                                 *herdrctl-projects*
@@ -260,8 +319,11 @@ Register project (a) fields: Name, Path, Machine. Calls `projects.add`:
 
 Projects are stored locally with `id`, `name`, `path`, `machine_id`,
 `created_at`. The generated id has form `project-<12 hex>` and is required by
-worker labels. Selecting a project row loads its workers and shows
-`Project: <name>`. `hnvim`/`:Herdr <path>` scoring: exact match = 2,
+worker labels. Select a project from Actions -> Switch project (projects on
+the selected machine, current marked `(current)`): stale rows clear
+immediately, delayed old responses are ignored, `Project: <name>` appears
+transiently, and only that project's manager/workers render.
+`hnvim`/`:Herdr <path>` scoring: exact match = 2,
 ancestor/prefix = 1, plus +2 if the project belongs to the currently selected
 machine; highest score wins and equal scores keep the first registry entry
 (no longest/deepest match guarantee; on the same machine exact beats ancestor,
@@ -270,9 +332,10 @@ and the selected-machine bonus applies before comparison). Nested example: if
 machine, opening `/work/app/packages/api/web` scores both as ancestors equally
 and picks the first; opening `/work/app/packages/api` favors the exact
 project. Select the
-intended project row explicitly when nested paths are ambiguous. Unmatched
-paths are marked unregistered with a prefilled registration dialog. Matching
-is local-path based; for remote projects select the machine first.
+intended project explicitly from Actions -> Switch project when nested paths
+are ambiguous. Unmatched paths show the unregistered sidebar state and a
+prefilled registration dialog. Matching is local-path based; for remote
+projects select the machine first.
 
 ================================================================================
 9. AGENTS AND MANAGER                                     *herdrctl-agents*
@@ -306,12 +369,15 @@ model? })`:
 On success the frontend opens/focuses the manager attachment (`hc get` +
 `hc attach`), refreshes workers/sessions, and reports success. Errors
 (unknown/not installed/no agent, needs_login, hc errors, not_found) stay in
-the dialog and explorer. Discovery queries exact `herdr.project=<registry
-project id>` and `herdr.role=manager`. When a returned row includes
-present/nonempty label metadata, both labels are verified and other project
-IDs or roles (such as backend/frontend/qa) are skipped; compact rows with
-absent/empty labels returned by that filtered query are trusted (not
-arbitrary unlabeled terminals). Finished terminals are ignored.
+the dialog and also appear transiently and in Status details. Discovery
+queries exact `herdr.project=<registry project id>` and
+`herdr.role=manager`. When a returned row includes present/nonempty label
+metadata, both labels are verified and other project IDs or roles (such as
+backend/frontend/qa) are skipped; compact rows with absent/empty labels
+returned by that filtered query are trusted (not arbitrary unlabeled
+terminals). Finished terminals are ignored. `projects.workers` result
+`manager` is authoritative for the sidebar manager row; compact manager
+sessions from `sessions.list` are a fallback.
 
 ================================================================================
 10. WORKERS AND LABELS                                    *herdrctl-workers*
@@ -321,10 +387,10 @@ from your manager or externally with `hc run` and exact labels:
 - Required: `herdr.project=<plugin registry project id>` and
   `herdr.role=worker`.
 - Optional display labels: `herdr.agent=<agent-id>`, `herdr.model=<model>`.
-  Explorer badge: a worker without agent metadata shows `[agent]` with role
-  `worker`; with `agent_kind` = `opencode` it shows `[opencode]`. Backend
-  `worker.kind` falls back to `worker` (distinct from the rendered badge);
-  `herdr.kind` does not control the badge.
+  Sidebar second agent line: `status · kind [· model]` (for example
+  `working · codex · gpt-5`), using agent kind metadata when available.
+  Backend `worker.kind` falls back to `worker`; `herdr.kind` does not control
+  the displayed kind.
 - The terminal must be live (not `finished`); finished entries are ignored.
 - When returned label metadata is present and nonempty, project and role are
   verified and rows with another project ID or role (backend/frontend/qa) are
@@ -340,34 +406,46 @@ Example command shape (replace id/path/agent args): >
     -- codex --no-daemon
 <
 The project id is the generated id in `projects.json` (not the project name);
-the explorer does not display it. `projects.workers({ project_id })` runs
+the sidebar does not display it. `projects.workers({ project_id })` runs
 `hc ls --json --label herdr.project=<id> --label herdr.role=worker`, filters
 live entries, normalizes fields (`agent_kind`/`agent`/`kind`, `model`,
 `status`, address, labels), and returns `{ workers = {...}, manager =
-<optional manager> }`. The frontend merges manager/worker rows into Agents
-and also uses manager sessions from `sessions.list`.
+<optional manager> }`. The frontend uses `result.manager` as authoritative,
+falls back to a compact manager session for the selected project/machine, and
+discards project-filtered records whose explicit project id/label conflicts
+with the selected project.
 
 Discovery uses the backend's local `hc ls --json` label queries (no per-machine
 `--machine` flag on `ls`); machine-prefixed addresses such as `prod/t7`
 normalize to `machine_id = prod`. Entries not returned by `hc ls --json`
-cannot be discovered. Live sessions for the selected machine in the Sessions
-section can be attached directly (including ones created outside Neovim).
-Statuses are read at load/refresh only (no polling); press `r` to refresh.
-Selecting an agent/session row attaches via `sessions.attach_info` (`hc get` +
-`hc attach`), focusing an existing tab instead of duplicating it.
+cannot be discovered. Actions -> Attach session calls a fresh
+`sessions.list({ machine_id = selected_machine.id })` and lists every session
+for that machine, including unrelated roles/shells, with `(attached)` markers
+and an offline/login state+why warning when empty. Statuses are read at
+load/refresh only (no polling); press `r` to refresh. Activating either line
+of an agent row or an Attach session item attaches via
+`sessions.attach_info` (`hc get` + `hc attach`), focusing an existing tab
+instead of duplicating it. Unknown sessions are never attributed to the
+selected project. Late responses from earlier project/machine switches are
+ignored.
 
 ================================================================================
 11. SHELLS AND TERMINAL TABS                            *herdrctl-terminals*
 
-Explorer `t` or tab bar `[+]` creates a persistent shell:
-`sessions.create({ machine_id, cwd, title = "shell" })` runs `hc run --bg
---json --no-parent --outlive-parent --name herdr-shell-...` with `--cwd`,
+Sidebar `t`, tab bar `[+]`, or Actions -> Open shell creates a persistent
+shell: `sessions.create({ machine_id, cwd, title = "shell" })` runs `hc run
+--bg --json --no-parent --outlive-parent --name herdr-shell-...` with `--cwd`,
 optional `--on`, and labels `herdr.kind=shell`, `herdr.title=shell`. The
 frontend calls `sessions.attach_info` and runs the returned `attach.argv`
 (`hc attach <address>`) in a native Neovim terminal buffer. Multiple tabs are
-numbered in the tab bar; `x` closes the active local attachment, `<Tab>`/
-`<S-Tab>` switches tabs, `<C-h>` focuses explorer, `<C-l>` focuses terminal.
-A process that exits leaves an `[exited]` tab; close it with `x`.
+numbered in the responsive tab bar with active `*`, `[+]`, and visible
+Actions; `x` closes the active local attachment, `<Tab>`/`<S-Tab>` switches
+tabs, `<C-h>` focuses the sidebar, `<C-l>` focuses terminal. A process that
+exits keeps its tab open; Status details shows the active tab status
+(`exited` / `exit N`); close it with `x`. Active tabs on a different
+machine/project carry compact `@<machine>`, `@<project>`, or `@?` context
+tags; switching project/machine keeps attachments alive and their real
+address/machine/project is always shown separately in Status details.
 
 Closing a tab deletes the local terminal buffer and sends best-effort
 `sessions.detach`; closing the workspace detaches all open tabs. `close` and
@@ -375,8 +453,9 @@ Closing a tab deletes the local terminal buffer and sends best-effort
 `{ detached = true, killed = false, persistent = true }` and work even
 without hc). The frontend never uses `close` for persistent sessions. Shells,
 managers, and workers persist after closing tabs, closing the workspace, or
-quitting Neovim; reopen and attach them again from Sessions/Agents. Memory
-note: closing the local attachment ends only the local hc attach client.
+quitting Neovim; reopen and attach them again from Actions -> Attach session
+or the project's agent rows. Memory note: closing the local attachment ends
+only the local hc attach client.
 
 ================================================================================
 12. PERSISTENCE                                         *herdrctl-persistence*
@@ -406,9 +485,12 @@ Neovim; Neovim holds only local attachment clients. Closing Neovim or
   explorer_width          40 (clamped to keep terminal area usable)
   notify_errors           true (vim.notify at ERROR level on errors)
   auto_insert_terminal    true (enter terminal mode when focusing a tab)
+  transient_timeout_ms    4000 (toast duration near terminal; 0 = stay)
   services                optional mocked/alternate service table
   keys                    deep-merged buffer-local key tables:
-                          explorer, tabbar, terminal
+                          explorer, tabbar, terminal;
+                          actions = "p" default in each (terminal normal
+                          mode only; terminal input keys stay untouched)
 
 There are no top-level `hc_path`, `candidates`, or `data_dir` setup keys.
 Backend overrides use service modules' `configure()` (see
@@ -438,6 +520,8 @@ Common recovery:
   repository are installed; sync plugin and rerun health.
 - `needs_login`: run the displayed `Run:`/`Hint:` command (or `hc machine
   login <label>`) in an external interactive terminal, then retry/refresh.
+  Full kind/message/context/field/hint/Run/Login/Interactive fields remain
+  in Actions -> Status details even with notify_errors=false.
 - `invalid_path`, `duplicate_name`, `duplicate_path`: fix path/name; names are
   globally unique case-insensitively, local path must be an existing
   directory, remote path absolute POSIX.
@@ -449,13 +533,17 @@ Common recovery:
   metadata is verified (other project IDs/roles skipped), while compact rows
   with absent/empty labels from that filtered query are trusted (not
   arbitrary unlabeled terminals). Worker launcher is not built in; live
-  Sessions for the selected machine remain directly attachable.
+  sessions for the selected machine remain attachable from Actions ->
+  Attach session.
 - `storage_corrupt`: inspect/repair or move the named JSON file manually; it
   was not overwritten.
 - `invalid_output`/`hc_failed`/`timeout`: check installed hc version/flags
-  with `hc --help`; run failing command manually; retry/refresh.
-- Stale statuses: no background poller; press r.
-- `[exited]` tab: close with x and open new shell or reattach session.
+  with `hc --help`; run failing command manually; retry/refresh; full details
+  stay in Status details.
+- Stale statuses: no background poller; press r. Switching project/machine
+  clears old rows and ignores delayed old responses.
+- Exited tab: Status details shows `exited`/`exit N`; close with x and open a
+  new shell or reattach from Actions -> Attach session.
 - :help herdrctl missing: run `:helptags <plugin-dir>/doc`.
 
 ================================================================================
@@ -489,10 +577,11 @@ Manager/worker labels: `herdr.project=<registry project id>`,
 `herdr.model`, `herdr.title` (shells). Manager/worker discovery queries exact
 project+role labels and verifies present/nonempty returned label metadata;
 compact rows with absent/empty labels from that filtered query are trusted.
-Worker explorer badge: `[agent]` without agent metadata (role `worker`), or
-`[opencode]` for `agent_kind` = `opencode`; backend `worker.kind` falls back
-to `worker` separately, and `herdr.kind` does not control the badge.
-`projects.add` stores local paths as normalized absolute paths
+`projects.workers` `manager` is authoritative for the sidebar manager row;
+compact manager sessions are a fallback. Sidebar second agent line shows
+`status · kind [· model]` using agent kind metadata when available; backend
+`worker.kind` falls back to `worker`, and `herdr.kind` does not control the
+displayed kind. `projects.add` stores local paths as normalized absolute paths
 preserving symlinks; realpath is used for duplicate detection/UI matching,
 not storage. `close`/`detach` never invoke hc kill/rm. Services expose
 `configure(input)` for backend settings (hc_path, data_dir, machines_path,
@@ -516,14 +605,22 @@ Shell syntax checks: >
   sh -n bin/hnvim
   sh -n tests/backend/fake_hc.sh
 <
+Frontend tests cover project sidebar scope/empty states/focus highlights,
+Actions menu and submenus/focus restoration, attach-session scoping/warnings,
+transient timeout and Status details with notify_errors=false, active context
+tags/details, stale-response guards, configurable shortcuts/terminal input,
+long names/resizing at 80/120/narrow widths, rendered layouts, dialogs,
+manager launch/reconnect, terminal tabs/detach/reopen, and health.
+
 ================================================================================
 17. FEATURE STATUS AND FUTURE WORK                        *herdrctl-future*
 
-Merged MVP: opt-in lazy.nvim setup, hnvim, :Herdr/:HerdrClose, workspace
-explorer/dialogs, local/SSH machine listing and registration, configurable
-agent detection, project registry with persistence, manager launch/reconnect,
-worker discovery by labels, persistent shells/tabs with safe detach, health
-check, and documentation/tests.
+Merged MVP: opt-in lazy.nvim setup, hnvim, :Herdr/:HerdrClose, project-focused
+sidebar, responsive tab bar with Actions entry, floating Actions menu,
+transient toast/Status details, form dialogs, local/SSH machine listing and
+registration, configurable agent detection, project registry with persistence,
+manager launch/reconnect, worker discovery by labels, persistent shells/tabs
+with safe detach, health check, and documentation/tests.
 
 Future/out of scope: PRD Should features Dashboard, Inbox messaging/approvals,
 and GitHub PR list/review; UI worker spawner; machine editing/removal;

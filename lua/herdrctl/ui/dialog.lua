@@ -98,10 +98,13 @@ function Dialog:_render()
   self.action_spans = {}
   local action_col = 0
   local action_line_parts = {}
-  for _, action in ipairs({
+  local actions = {
     { label = self.submit_label, action = "submit" },
-    { label = self.cancel_label, action = "cancel" },
-  }) do
+  }
+  if not self.hide_cancel then
+    table.insert(actions, { label = self.cancel_label, action = "cancel" })
+  end
+  for _, action in ipairs(actions) do
     local text = "[ " .. action.label .. " ]"
     table.insert(action_line_parts, text)
     table.insert(self.action_spans, {
@@ -110,7 +113,7 @@ function Dialog:_render()
       action = action.action,
     })
     action_col = action_col + #text
-    if action.action == "submit" then
+    if action.action == "submit" and not self.hide_cancel then
       action_col = action_col + 2
       table.insert(action_line_parts, "  ")
     end
@@ -222,7 +225,7 @@ function Dialog:_action_for_col(line_number, col)
       return span.action
     end
   end
-  if col <= self.action_spans[1].start_col then
+  if #self.action_spans == 1 or col <= self.action_spans[1].start_col then
     return "submit"
   end
   return "cancel"
@@ -539,6 +542,7 @@ function M.open(opts)
   dialog.width = opts.width or 64
   dialog.submit_label = opts.submit_label or "Save"
   dialog.cancel_label = opts.cancel_label or "Cancel"
+  dialog.hide_cancel = opts.hide_cancel == true
   dialog.validate = opts.validate
   dialog.on_submit = opts.on_submit or function() end
   dialog.on_cancel = opts.on_cancel
