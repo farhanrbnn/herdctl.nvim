@@ -1,70 +1,212 @@
 local api = vim.api
+local model = require("herdrctl.ui.model")
 
 local M = {}
 
 local ns = api.nvim_create_namespace("herdrctl-tabbar")
 
-local function setup_highlights()
-  api.nvim_set_hl(0, "HerdrTabActive", { link = "Visual", default = true })
-  api.nvim_set_hl(0, "HerdrTabText", { link = "Comment", default = true })
-  api.nvim_set_hl(0, "HerdrTabPlus", { link = "Function", default = true })
+local VARIANTS = {
+  { tab = "  ", before_plus = "  ", plus_actions = "  " },
+  { tab = "  ", before_plus = "  ", plus_actions = " " },
+  { tab = " ", before_plus = " ", plus_actions = " " },
+  { tab = "", before_plus = " ", plus_actions = " " },
+}
+
+local function tab_tag_limit(width)
+  return math.max(4, math.min(12, width - 17))
 end
-setup_highlights()
+
+local function tab_token(desc, limit, tag_limit)
+  local label = ""
+  if limit > 0 then
+    label = " " .. model.clip_text(desc.title, limit)
+  end
+  local token = "[" .. tostring(desc.index) .. "]" .. label .. (desc.active and "*" or "")
+  if desc.active and desc.tag and desc.tag ~= "" then
+    token = token .. " " .. model.clip_text(desc.tag, tag_limit)
+  end
+  return token
+end
+
+local function build_text(descs, limit, variant, tag_limit)
+  local tokens = {}
+  for _, desc in ipairs(descs) do
+    table.insert(tokens, tab_token(desc, limit, tag_limit))
+  end
+  local text = table.concat(tokens, variant.tab)
+  if #tokens > 0 then
+    text = text .. variant.before_plus
+  end
+  text = text .. "[+]" .. variant.plus_actions .. "Actions"
+  return text
+end
+
+local function find_layout(descs, width, max_title)
+  local tag_limit = tab_tag_limit(width)
+  for limit = max_title, 0, -1 do
+    for _, variant in ipairs(VARIANTS) do
+      local text = build_text(descs, limit, variant, tag_limit)
+      if model.display_width(text) <= width then
+        return {
+          descs = descs,
+          limit = limit,
+          variant = variant,
+          tag_limit = tag_limit,
+          text = text,
+        }
+      end
+    end
+  end
+  return nil
+end
 
 function M.render(ws)
   local buf = ws.tabbar_buf
   if not buf or not api.nvim_buf_is_valid(buf) then
     return
   end
+  local width = 39
+  if ws.tabbar_win and api.nvim_win_is_valid(ws.tabbar_win) then
+    width = api.nvim_win_get_width(ws.tabbar_win)
+  elseif ws.explorer_win and api.nvim_win_is_valid(ws.explorer_win) then
+    width = math.max(1, vim.o.columns - api.nvim_win_get_width(ws.explorer_win) - 1)
+  end
+  width = math.max(1, width)
+
+  local descs = {}
+  local max_title = 1
+  for index, terminal in ipairs(ws.terminals or {}) do
+    local title = tostring(terminal.title or terminal.id or "terminal")
+    local title_width = model.clip_text(title, 18)
+    local clipped_title = title_width
+    local active = terminal.id == ws.active_terminal_id
+    local tag = ""
+    if active then
+      tag = model.active_tab_tag(ws, terminal) or ""
+    end
+    table.insert(descs, {
+      index = index,
+      id = terminal.id,
+      title = title,
+      active = active,
+      tag = tag,
+    })
+    max_title = math.max(max_title, model.display_width(clipped_title))
+  end
+
+  local layout = find_layout(descs, width, max_title)
+  if not layout and #descs > 0 then
+    local active = nil
+    for _, desc in ipairs(descs) do
+      if desc.active then
+        active = desc
+        break
+      end
+    end
+    local subset = {}
+    if active then
+      table.insert(subset, active)
+    else
+      table.insert(subset, descs[1])
+    end
+    layout = find_layout(subset, width, max_title)
+    if layout then
+      for _, desc in ipairs(descs) do
+        if desc ~= active and (not active or desc ~= descs[1]) then
+          local already = false
+          for _, chosen in ipairs(subset) do
+            if chosen == desc then
+              already = true
+              break
+            end
+          end
+          if not already then
+            local candidate = {}
+            for _, chosen in ipairs(subset) do
+              table.insert(candidate, chosen)
+            end
+            table.insert(candidate, desc)
+            table.sort(candidate, function(a, b)
+              return a.index < b.index
+            end)
+            local candidate_layout = find_layout(candidate, width, max_title)
+            if candidate_layout then
+              subset = candidate
+              layout = candidate_layout
+            end
+          end
+        end
+      end
+      layout = find_layout(subset, width, max_title)
+    end
+  end
+
+  if not layout then
+    layout = {
+      descs = {},
+      limit = 0,
+      variant = VARIANTS[4],
+      tag_limit = 0,
+      fallback_text = model.clip_text("[+] Actions", width),
+    }
+  end
+
   local parts = {}
-  local col = 0
   local spans = {}
   local marks = {}
-  local function append(text, group)
-    table.insert(parts, text)
-    marks[#marks + 1] = {
-      start_col = col,
-      finish_col = col + #text,
-      group = group or "HerdrTabText",
-    }
-    col = col + #text
-  end
-  if #ws.terminals == 0 then
-    local text = "[+] New shell tab"
-    spans[#spans + 1] = {
-      type = "new_shell",
-      start_col = col,
-      finish_col = col + #text,
-    }
-    append(text, "HerdrTabPlus")
-  else
-    for index, terminal in ipairs(ws.terminals) do
-      if index > 1 then
-        append("  ", "HerdrTabText")
-      end
-      local active = terminal.id == ws.active_terminal_id
-      local title = tostring(terminal.title or terminal.id)
-      if #title > 18 then
-        title = title:sub(1, 17) .. "~"
-      end
-      local text = "[" .. tostring(index) .. "] " .. title .. (active and "*" or "")
-      spans[#spans + 1] = {
-        type = "terminal",
-        id = terminal.id,
-        start_col = col,
-        finish_col = col + #text,
-      }
-      append(text, active and "HerdrTabActive" or "HerdrTabText")
+  local col = 0
+  local function append(text, span, group)
+    if text == "" then
+      return
     end
-    append("  ", "HerdrTabText")
-    local plus = "[+]"
-    spans[#spans + 1] = {
-      type = "new_shell",
-      start_col = col,
-      finish_col = col + #plus,
-    }
-    append(plus, "HerdrTabPlus")
+    local start_col = col
+    table.insert(parts, text)
+    col = col + #text
+    if span then
+      span.start_col = start_col
+      span.finish_col = col
+      table.insert(spans, span)
+    end
+    if group then
+      table.insert(marks, {
+        start_col = start_col,
+        finish_col = col,
+        group = group,
+      })
+    end
   end
+
+  local variant = layout.variant
+  if layout.fallback_text then
+    if width >= 10 then
+      append("[+]", { type = "new_shell" }, "Function")
+      if width >= 11 then
+        append(" ", nil, nil)
+      end
+      append("Actions", { type = "actions" }, "Title")
+    elseif width >= 7 then
+      append("Actions", { type = "actions" }, "Title")
+    else
+      append(layout.fallback_text, { type = "actions" }, "Title")
+    end
+  else
+    for position, desc in ipairs(layout.descs) do
+      if position > 1 then
+        append(variant.tab, nil, nil)
+      end
+      append(tab_token(desc, layout.limit, layout.tag_limit), {
+        type = "terminal",
+        id = desc.id,
+      }, desc.active and "Visual" or "Comment")
+    end
+    if #layout.descs > 0 then
+      append(variant.before_plus, nil, nil)
+    end
+    append("[+]", { type = "new_shell" }, "Function")
+    append(variant.plus_actions, nil, nil)
+    append("Actions", { type = "actions" }, "Title")
+  end
+
   local line = table.concat(parts)
   pcall(api.nvim_buf_set_option, buf, "modifiable", true)
   api.nvim_buf_set_lines(buf, 0, -1, false, { line })
@@ -80,6 +222,7 @@ function M.render(ws)
   end
   ws.tabbar_spans = spans
   ws.tabbar_line = line
+  ws.tabbar_hidden_tabs = math.max(0, #descs - #layout.descs)
 end
 
 function M.span_at_cursor(ws)
@@ -95,6 +238,15 @@ function M.span_at_cursor(ws)
     end
   end
   return spans[#spans]
+end
+
+function M.actions_span(ws)
+  for _, span in ipairs(ws.tabbar_spans or {}) do
+    if span.type == "actions" then
+      return span
+    end
+  end
+  return nil
 end
 
 return M

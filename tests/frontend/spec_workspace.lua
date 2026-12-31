@@ -3,7 +3,7 @@ local fixtures = require("fixtures")
 local api = vim.api
 local test = h.test
 
-test(":Herdr opens a dedicated workspace tabpage and renders the explorer", function()
+test(":Herdr opens a dedicated workspace tabpage and renders a focused sidebar", function()
   local services, state, calls = fixtures.make()
   local original_tab = api.nvim_get_current_tabpage()
   local ws = h.open_workspace(services, "/tmp/herdr-demo")
@@ -20,7 +20,7 @@ test(":Herdr opens a dedicated workspace tabpage and renders the explorer", func
   local explorer_pos = api.nvim_win_get_position(ws.explorer_win)
   local area_pos = api.nvim_win_get_position(ws.area_win)
   local tabbar_pos = api.nvim_win_get_position(ws.tabbar_win)
-  h.assert_true(explorer_pos[2] < area_pos[2], "explorer should be to the left of the terminal area")
+  h.assert_true(explorer_pos[2] < area_pos[2], "sidebar should be left of the terminal area")
   h.assert_true(tabbar_pos[1] < area_pos[1], "tab bar should be above the terminal area")
   h.assert_true(vim.wo[ws.explorer_win].winfixwidth)
   h.assert_true(vim.wo[ws.tabbar_win].winfixheight)
@@ -34,20 +34,38 @@ test(":Herdr opens a dedicated workspace tabpage and renders the explorer", func
   h.assert_equals(#ws.machines, 2)
   h.assert_equals(#ws.projects, 2)
   h.assert_equals(#ws.agents, 3)
-  h.assert_equals(#state.workers, 3)
+
+  local lines = ws.explorer_lines
+  h.assert_equals(lines[1], "demo")
+  h.assert_equals(lines[2], "Local")
+  h.assert_equals(lines[3], "")
+  h.assert_contains(h.explorer_text(ws), "  demo manager\n  working · codex · gpt-5")
+  h.assert_contains(h.explorer_text(ws), "  worker-1\n  working · codex · gpt-5")
+  h.assert_contains(h.explorer_text(ws), "  worker-2\n  needs approval · opencode · deepseek")
+  h.assert_equals(#lines, 9, "sidebar should only contain project, machine, and agent rows")
 
   local text = h.explorer_text(ws)
-  h.assert_contains(text, "herdrctl workspace")
-  h.assert_contains(text, "> Local  (local) [connected]")
-  h.assert_contains(text, "prod  (ssh) me@prod [offline]")
-  h.assert_contains(text, "> demo  /tmp/herdr-demo")
-  h.assert_contains(text, "other  /tmp/herdr-other")
-  h.assert_contains(text, "[codex] demo manager gpt-5 (working) manager")
-  h.assert_contains(text, "[codex] worker-1 gpt-5 (working) worker")
-  h.assert_contains(text, "[opencode] worker-2 deepseek (needs approval) worker")
-  h.assert_contains(text, "Sessions")
-  h.assert_contains(text, "old shell")
-  h.assert_contains(text, "Status: Project: demo")
+  for _, forbidden in ipairs({
+    "herdrctl workspace", "Machines", "Projects", "Agents", "Terminals", "Sessions",
+    "Status", "Path:", "/tmp/herdr-demo", "Add machine", "Register project",
+    "Manager setup", "New shell", "old shell", "t-manager",
+  }) do
+    h.assert_equals(text:find(forbidden, 1, true), nil, "sidebar should not contain " .. forbidden)
+  end
+  h.assert_true(ws.explorer_rows[4] ~= nil and ws.explorer_rows[4].type == "agent")
+  h.assert_true(ws.explorer_rows[5] ~= nil and ws.explorer_rows[5].type == "agent",
+    "second line of agent row must activate the same agent")
+  h.assert_equals(ws.explorer_rows[1], nil)
+
+  h.assert_contains(ws.tabbar_line, "[+]")
+  h.assert_contains(ws.tabbar_line, "Actions")
+  local tabbar = require("herdrctl.ui.tabbar")
+  h.assert_true(tabbar.actions_span(ws) ~= nil)
+  h.assert_true(h.transient_text(ws):find("Project: demo", 1, true) ~= nil)
+  h.assert_true(ws.transient_win ~= nil and api.nvim_win_is_valid(ws.transient_win))
+  local transient_config = api.nvim_win_get_config(ws.transient_win)
+  h.assert_equals(transient_config.relative, "win")
+  h.assert_equals(transient_config.win, ws.area_win)
 
   local project_list_calls = fixtures.calls_for(calls, "projects", "list")
   h.assert_true(#project_list_calls >= 1)
@@ -119,6 +137,9 @@ test("Herdr is a singleton and HerdrClose restores editor layout and state", fun
   h.assert_equals(api.nvim_buf_get_lines(original_buf, 0, -1, false)[2], "second line")
   h.assert_equals(fixtures.count_calls(calls, "sessions", "close"), 0)
   h.assert_equals(fixtures.count_calls(calls, "sessions", "detach"), 0)
+  for _, win in ipairs(api.nvim_list_wins()) do
+    h.assert_equals(api.nvim_win_get_config(win).relative, "", "no floating overlays should remain")
+  end
 end)
 
 test("hnvim path selects matching project or offers registration for unregistered path", function()
@@ -133,8 +154,12 @@ test("hnvim path selects matching project or offers registration for unregistere
   h.assert_equals(ws2.selected_project_id, nil)
   h.assert_equals(ws2.unregistered_path, "/tmp/new-project")
   local text = h.explorer_text(ws2)
-  h.assert_contains(text, "unregistered: /tmp/new-project")
-  h.assert_contains(text, "Project not registered: /tmp/new-project")
+  h.assert_contains(text, "new-project")
+  h.assert_contains(text, "Local")
+  h.assert_contains(text, "Not registered")
+  h.assert_contains(text, "Press a to register")
+  h.assert_equals(text:find("/tmp/new-project", 1, true), nil, "sidebar must not show full paths")
+  h.assert_contains(h.transient_text(ws2), "Project not registered:")
 
   h.focus_explorer()
   h.feed("a")
@@ -162,7 +187,12 @@ test("hnvim path selects matching project or offers registration for unregistere
   h.assert_equals(ws2.unregistered_path, nil)
   h.assert_equals(ws2.status.kind, "success")
   h.assert_contains(ws2.status.message, "Project registered: brand-new")
-  h.assert_contains(h.explorer_text(ws2), "brand-new  /tmp/herdr-brand-new")
+  local sidebar = h.explorer_text(ws2)
+  h.assert_contains(sidebar, "brand-new")
+  h.assert_contains(sidebar, "No agents yet")
+  h.assert_contains(sidebar, "Press m for manager")
+  h.assert_equals(sidebar:find("/tmp/herdr-brand-new", 1, true), nil)
+  h.assert_contains(h.transient_text(ws2), "Project registered: brand-new")
   local add_calls = fixtures.calls_for(calls2, "projects", "add")
   h.assert_equals(#add_calls, 1)
   h.assert_equals(add_calls[1].input, {
@@ -172,50 +202,61 @@ test("hnvim path selects matching project or offers registration for unregistere
   })
 end)
 
-test("machine, project, and agent selection reloads workers through the backend contract", function()
-  local services, state, calls = fixtures.make()
+test("machine and project switching reloads scoped agents and clears stale rows", function()
+  local services, _, calls = fixtures.make()
   local ws = h.open_workspace(services, "/tmp/herdr-demo")
-  h.assert_equals(h.find_explorer_line(ws, "worker-3"), nil)
+  local workspace = require("herdrctl.ui.workspace")
 
-  h.activate_explorer_line(ws, "prod  (ssh)")
+  workspace.select_machine("prod")
   h.wait_for(2000, function()
-    local current = require("herdrctl.ui.workspace").get_state()
+    local current = workspace.get_state()
     return current ~= nil and current.selected_machine_id == "prod"
       and current.selected_project_id == "p-remote"
       and not current.loading.projects
       and not current.loading.workers
       and not current.loading.sessions
   end, "remote machine selection")
-  ws = require("herdrctl.ui.workspace").get_state()
-  h.assert_equals(ws.status.message, "Machine: prod")
-  h.assert_contains(h.explorer_text(ws), "> remote  /srv/remote")
+  ws = workspace.get_state()
+  h.assert_contains(h.transient_text(ws), "Machine: prod")
+  local sidebar = h.explorer_text(ws)
+  h.assert_contains(sidebar, "remote")
+  h.assert_contains(sidebar, "prod")
+  h.assert_contains(sidebar, "No agents yet")
+  h.assert_equals(sidebar:find("worker-1", 1, true), nil)
+  h.assert_equals(sidebar:find("demo manager", 1, true), nil)
+  h.assert_equals(sidebar:find("/srv/remote", 1, true), nil)
   local remote_workers = fixtures.calls_for(calls, "projects", "workers")
   h.assert_equals(remote_workers[#remote_workers].input.project_id, "p-remote")
-  h.assert_true(#fixtures.calls_for(calls, "projects", "list") >= 2)
-  h.assert_equals(fixtures.calls_for(calls, "projects", "list")[#fixtures.calls_for(calls, "projects", "list")].input.machine_id, "prod")
+  local project_calls = fixtures.calls_for(calls, "projects", "list")
+  h.assert_equals(project_calls[#project_calls].input.machine_id, "prod")
 
-  h.activate_explorer_line(ws, "Local  (local)")
+  workspace.select_machine("local")
   h.wait_for(2000, function()
-    local current = require("herdrctl.ui.workspace").get_state()
+    local current = workspace.get_state()
     return current ~= nil and current.selected_machine_id == "local"
       and current.selected_project_id == "p-demo"
       and not current.loading.projects
       and not current.loading.workers
       and not current.loading.sessions
   end, "local machine selection")
-  ws = require("herdrctl.ui.workspace").get_state()
+  ws = workspace.get_state()
   h.assert_equals(#ws.agents, 3)
+  h.assert_contains(h.explorer_text(ws), "worker-1")
 
-  h.activate_explorer_line(ws, "other  /tmp/herdr-other")
+  workspace.select_project("p-other")
   h.wait_for(1500, function()
-    local current = require("herdrctl.ui.workspace").get_state()
+    local current = workspace.get_state()
     return current ~= nil and current.selected_project_id == "p-other"
       and not current.loading.workers
   end, "project selection")
-  ws = require("herdrctl.ui.workspace").get_state()
+  ws = workspace.get_state()
   h.assert_equals(ws.status.message, "Project: other")
-  local text = h.explorer_text(ws)
-  h.assert_contains(text, "[agy] worker-3 gemini (complete) worker")
+  sidebar = h.explorer_text(ws)
+  h.assert_contains(sidebar, "other")
+  h.assert_contains(sidebar, "  worker-3\n  complete · agy · gemini")
+  h.assert_equals(sidebar:find("demo manager", 1, true), nil)
+  h.assert_equals(sidebar:find("worker-1", 1, true), nil)
+  h.assert_equals(sidebar:find("worker-2", 1, true), nil)
   local worker_calls = fixtures.calls_for(calls, "projects", "workers")
   h.assert_equals(worker_calls[#worker_calls].input.project_id, "p-other")
 end)

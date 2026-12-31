@@ -334,21 +334,309 @@ function M.open_manager_setup(ws, ctx)
   return d
 end
 
+local function append_error_fields(fields, ws)
+  local err = ws.last_error
+  if type(err) ~= "table" then
+    table.insert(fields, {
+      name = "error",
+      label = "Error",
+      type = "info",
+      readonly = true,
+      value = "none",
+    })
+    return
+  end
+  local kind = tostring(err.kind or "error")
+  local message = tostring(err.message or "")
+  table.insert(fields, {
+    name = "error",
+    label = "Error",
+    type = "info",
+    readonly = true,
+    value = "[" .. kind .. "] " .. message,
+  })
+  if type(err.context) == "string" and err.context ~= "" then
+    table.insert(fields, {
+      name = "error_context",
+      label = "Context",
+      type = "info",
+      readonly = true,
+      value = err.context,
+    })
+  end
+  if err.field ~= nil and tostring(err.field) ~= "" then
+    table.insert(fields, {
+      name = "error_field",
+      label = "Field",
+      type = "info",
+      readonly = true,
+      value = tostring(err.field),
+    })
+  end
+  if type(err.hint) == "string" and err.hint ~= "" then
+    table.insert(fields, {
+      name = "hint",
+      label = "Hint",
+      type = "info",
+      readonly = true,
+      value = err.hint,
+    })
+  end
+  local interactive = type(err.interactive) == "table" and err.interactive or {}
+  local run = err.interactive_command
+  if (type(run) ~= "string" or run == "") and type(interactive.command) == "string" then
+    run = interactive.command
+  end
+  if type(run) == "string" and run ~= "" then
+    table.insert(fields, {
+      name = "run",
+      label = "Run",
+      type = "info",
+      readonly = true,
+      value = run,
+    })
+  end
+  local login = interactive.login_command
+  if type(login) == "string" and login ~= "" and login ~= run then
+    table.insert(fields, {
+      name = "login",
+      label = "Login",
+      type = "info",
+      readonly = true,
+      value = login,
+    })
+  end
+  if type(interactive.description) == "string" and interactive.description ~= "" then
+    table.insert(fields, {
+      name = "interactive",
+      label = "Interactive",
+      type = "info",
+      readonly = true,
+      value = interactive.description,
+    })
+  end
+end
+
+function M.open_status_details(ws, ctx)
+  ctx = ctx or {}
+  local project = model.find_by_id(ws.projects or {}, ws.selected_project_id)
+  local machine = model.find_by_id(ws.machines or {}, ws.selected_machine_id)
+  local fields = {}
+
+  local project_value
+  if project then
+    project_value = project.name
+    if project.path ~= "" then
+      project_value = project_value .. " (" .. project.path .. ")"
+    end
+  elseif type(ws.unregistered_path) == "string" and ws.unregistered_path ~= "" then
+    project_value = tostring(model.basename(ws.unregistered_path))
+      .. " (unregistered: " .. ws.unregistered_path .. ")"
+  else
+    project_value = "No project"
+  end
+  table.insert(fields, {
+    name = "selected_project",
+    label = "Selected project",
+    type = "info",
+    readonly = true,
+    value = project_value,
+  })
+
+  local machine_value
+  if machine then
+    local state = machine.status or "unknown"
+    local raw = machine.raw or {}
+    if type(raw.state) == "string" and raw.state ~= "" then
+      state = raw.state
+    end
+    machine_value = model.machine_label(machine, ws.selected_machine_id)
+      .. " (" .. tostring(machine.kind or "machine") .. ", " .. tostring(state) .. ")"
+  else
+    machine_value = model.machine_label(nil, ws.selected_machine_id)
+  end
+  table.insert(fields, {
+    name = "selected_machine",
+    label = "Selected machine",
+    type = "info",
+    readonly = true,
+    value = machine_value,
+  })
+
+  if machine and type(machine.raw) == "table" then
+    local raw = machine.raw
+    if type(raw.why) == "string" and raw.why ~= "" then
+      table.insert(fields, {
+        name = "machine_reason",
+        label = "Machine reason",
+        type = "info",
+        readonly = true,
+        value = raw.why,
+      })
+    end
+    local interactive = type(raw.interactive) == "table" and raw.interactive or {}
+    local action = raw.interactive_command
+    if (type(action) ~= "string" or action == "") and type(interactive.command) == "string" then
+      action = interactive.command
+    end
+    if (type(action) ~= "string" or action == "") and type(interactive.login_command) == "string" then
+      action = interactive.login_command
+    end
+    if type(action) == "string" and action ~= "" then
+      table.insert(fields, {
+        name = "machine_action",
+        label = "Machine action",
+        type = "info",
+        readonly = true,
+        value = action,
+      })
+    end
+    if type(interactive.description) == "string" and interactive.description ~= "" then
+      table.insert(fields, {
+        name = "machine_help",
+        label = "Machine help",
+        type = "info",
+        readonly = true,
+        value = interactive.description,
+      })
+    end
+  end
+
+  local names = {}
+  local manager_count = 0
+  for _, agent in ipairs(ws.agents or {}) do
+    table.insert(names, tostring(agent.name or agent.id))
+    if agent.is_manager then
+      manager_count = manager_count + 1
+    end
+  end
+  local agents_value = tostring(#(ws.agents or {})) .. " agents"
+  if manager_count > 0 then
+    agents_value = agents_value .. " (" .. tostring(manager_count) .. " manager"
+      .. (manager_count == 1 and "" or "s") .. ")"
+  end
+  if #names > 0 then
+    agents_value = agents_value .. ": " .. table.concat(names, ", ")
+  end
+  if ws.loading and ws.loading.workers then
+    agents_value = agents_value .. " (loading)"
+  end
+  table.insert(fields, {
+    name = "agents",
+    label = "Agents",
+    type = "info",
+    readonly = true,
+    value = agents_value,
+  })
+
+  local loading = {}
+  for _, name in ipairs({ "machines", "projects", "workers", "sessions", "agents" }) do
+    if ws.loading and ws.loading[name] then
+      table.insert(loading, name)
+    end
+  end
+  local status_text
+  if #loading > 0 then
+    status_text = "Loading " .. table.concat(loading, ", ") .. "..."
+  else
+    local status = ws.status or {}
+    status_text = "[" .. tostring(status.kind or "info") .. "] " .. tostring(status.message or "Ready")
+  end
+  table.insert(fields, {
+    name = "status",
+    label = "Status",
+    type = "info",
+    readonly = true,
+    value = status_text,
+  })
+
+  local active_tab = model.active_terminal(ws)
+  if active_tab then
+    local context = model.active_tab_context(ws, active_tab)
+    table.insert(fields, {
+      name = "active_session",
+      label = "Active session",
+      type = "info",
+      readonly = true,
+      value = tostring(context.title or active_tab.title or active_tab.id)
+        .. " (" .. tostring(active_tab.kind or "terminal") .. ", "
+        .. tostring(active_tab.status or "running") .. ")",
+    })
+    table.insert(fields, {
+      name = "active_address",
+      label = "Active address",
+      type = "info",
+      readonly = true,
+      value = tostring(context.address),
+    })
+    local active_machine = tostring(context.machine_label)
+    if context.machine_id ~= nil and tostring(context.machine_id) ~= "" then
+      active_machine = active_machine .. " [" .. tostring(context.machine_id) .. "]"
+    end
+    table.insert(fields, {
+      name = "active_machine",
+      label = "Active machine",
+      type = "info",
+      readonly = true,
+      value = active_machine,
+    })
+    local active_project = context.project_label and tostring(context.project_label) or "unknown"
+    if context.project_id ~= nil and tostring(context.project_id) ~= ""
+        and active_project ~= "unknown" then
+      active_project = active_project .. " [" .. tostring(context.project_id) .. "]"
+    end
+    table.insert(fields, {
+      name = "active_project",
+      label = "Active project",
+      type = "info",
+      readonly = true,
+      value = active_project,
+    })
+  else
+    table.insert(fields, {
+      name = "active_session",
+      label = "Active session",
+      type = "info",
+      readonly = true,
+      value = "none",
+    })
+  end
+
+  append_error_fields(fields, ws)
+
+  local d
+  d = dialog.open({
+    title = "Status details",
+    width = 76,
+    submit_label = "Close",
+    hide_cancel = true,
+    fields = fields,
+    on_submit = function(form)
+      form:close()
+    end,
+  })
+  wrap_close(d, ctx)
+  return d
+end
+
 function M.open_help(ctx)
   ctx = ctx or {}
   local d
   d = dialog.open({
     title = "Herdr workspace keys",
-    width = 68,
+    width = 70,
     submit_label = "Close",
-    cancel_label = "Dismiss",
     fields = {
+      { name = "actions", label = "Actions", type = "info", readonly = true,
+        value = "p opens menu: switch project/machine, register/add, manager, attach session, shell, details, help" },
       { name = "explorer", label = "Explorer", type = "info", readonly = true,
-        value = "Enter activate  A add machine  a add project  m manager" },
-      { name = "tabs", label = "Terminals", type = "info", readonly = true,
-        value = "t new shell  x close tab  Tab/S-Tab switch  C-l focus" },
+        value = "Enter attaches agent row  p Actions  A machine  a project  m manager  r refresh  q close" },
+      { name = "tabs", label = "Tab bar", type = "info", readonly = true,
+        value = "Enter open tab  Tab/S-Tab switch  C-h/C-l focus  t shell  x close  p Actions  q close" },
+      { name = "terminal", label = "Terminal", type = "info", readonly = true,
+        value = "Normal mode: Tab/S-Tab tabs  C-h explorer  p Actions. Input keys stay untouched." },
       { name = "general", label = "General", type = "info", readonly = true,
-        value = "r refresh  ? help  q close workspace" },
+        value = "? help  transient messages appear near the terminal; full errors live in Status details" },
       { name = "detach", label = "Detach", type = "info", readonly = true,
         value = "Closing tabs or nvim never kills persistent Herdr sessions." },
     },

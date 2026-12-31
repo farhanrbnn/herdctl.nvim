@@ -73,13 +73,22 @@ function M.status_label(raw_status)
   return normalized
 end
 
+local function first_nonempty(...)
+  for _, value in ipairs({ ... }) do
+    if type(value) == "string" and value ~= "" then
+      return value
+    end
+  end
+  return nil
+end
+
 function M.machine(raw, index)
   if type(raw) ~= "table" then
     raw = { label = as_string(raw, "machine-" .. tostring(index or 1)) }
   end
   local raw_id = raw.id or raw.machine_id or raw.machineId or raw.label or raw.name
   local id = as_string(raw_id, "machine-" .. tostring(index or 1))
-  local label = as_string(raw.label or raw.name or raw.host or id, id)
+  local label = as_string(first_nonempty(raw.label, raw.name, raw.host, id), id)
   local kind = as_string(raw.kind or raw.type or raw.mode, raw.target and "ssh" or "local")
   local target = as_string(raw.target or raw.host or raw.ssh or raw.address or raw.remote or "", "")
   return {
@@ -298,6 +307,7 @@ function M.session(raw, index)
     status_raw = status_raw,
     machine_id = raw.machine_id ~= nil and as_string(raw.machine_id, nil) or nil,
     project_id = raw.project_id ~= nil and as_string(raw.project_id, nil) or nil,
+    project_name = as_string(raw.project_name, ""),
     cwd = as_string(raw.cwd or raw.path, ""),
     command = M.command(raw),
     persistent = raw.persistent ~= false,
@@ -474,6 +484,155 @@ function M.terminal_title(session)
     title = session.id or "terminal"
   end
   return tostring(title)
+end
+
+function M.display_width(text)
+  local value = tostring(text or "")
+  local ok, width = pcall(vim.fn.strdisplaywidth, value)
+  if ok and type(width) == "number" then
+    return width
+  end
+  return #value
+end
+
+function M.clip_text(text, width)
+  local value = tostring(text or "")
+  if width == nil or width <= 0 then
+    return ""
+  end
+  if M.display_width(value) <= width then
+    return value
+  end
+  if width == 1 then
+    return "~"
+  end
+  local target = width - 1
+  local chars = vim.fn.strchars(value)
+  local parts = {}
+  local used = 0
+  for index = 1, chars do
+    local char = vim.fn.strcharpart(value, index - 1, 1)
+    local char_width = M.display_width(char)
+    if used + char_width > target then
+      break
+    end
+    table.insert(parts, char)
+    used = used + char_width
+  end
+  return table.concat(parts) .. "~"
+end
+
+function M.machine_label(machine, fallback_id)
+  if machine and type(machine.label) == "string" and machine.label ~= "" then
+    return machine.label
+  end
+  if machine and machine.id ~= nil and tostring(machine.id) ~= "" then
+    return tostring(machine.id)
+  end
+  if fallback_id ~= nil and tostring(fallback_id) ~= "" then
+    return tostring(fallback_id)
+  end
+  return "no machine"
+end
+
+function M.project_context_name(project, unregistered_path)
+  if project and type(project.name) == "string" and project.name ~= "" then
+    return project.name
+  end
+  if type(unregistered_path) == "string" and unregistered_path ~= "" then
+    local base = M.basename(unregistered_path)
+    if base ~= "" then
+      return base
+    end
+  end
+  return nil
+end
+
+function M.active_terminal(ws)
+  if not ws then
+    return nil
+  end
+  for _, tab in ipairs(ws.terminals or {}) do
+    if tab.id == ws.active_terminal_id then
+      return tab
+    end
+  end
+  return nil
+end
+
+function M.agent_focused(ws, agent)
+  if not ws or not agent then
+    return false
+  end
+  local tab = M.active_terminal(ws)
+  if not tab or not tab.session_id or not agent.session_id then
+    return false
+  end
+  if tostring(tab.session_id) ~= tostring(agent.session_id) then
+    return false
+  end
+  if tab.machine_id and agent.machine_id
+      and tostring(tab.machine_id) ~= tostring(agent.machine_id) then
+    return false
+  end
+  return true
+end
+
+function M.active_tab_context(ws, tab)
+  if not ws or not tab then
+    return nil
+  end
+  local machine = M.find_by_id(ws.machines or {}, tab.machine_id)
+  local machine_label = tab.machine_id ~= nil and M.machine_label(machine, tab.machine_id) or nil
+  local project_id = tab.project_id
+  if project_id == nil and tab.session and tab.session.project_id ~= nil then
+    project_id = tab.session.project_id
+  end
+  local project = project_id ~= nil and M.find_by_id(ws.projects or {}, project_id) or nil
+  local project_label = nil
+  if project_id ~= nil and tostring(project_id) ~= "" then
+    project_label = (project and project.name) or tab.project_name or tostring(project_id)
+  end
+  local session = tab.session or {}
+  local address = session.raw and (session.raw.address or session.raw.id) or nil
+  if address == nil or address == "" then
+    address = tab.session_id or tab.id
+  end
+  return {
+    machine_id = tab.machine_id,
+    machine_label = machine_label or "unknown",
+    project_id = project_id,
+    project_label = project_label,
+    address = address,
+    title = tab.title or (session.title) or tab.id,
+    selected_machine_match = tab.machine_id == nil
+      or tostring(tab.machine_id) == tostring(ws.selected_machine_id),
+    selected_project_match = project_id == nil
+      or tostring(project_id) == tostring(ws.selected_project_id),
+  }
+end
+
+function M.active_tab_tag(ws, tab)
+  if not ws or not tab then
+    return ""
+  end
+  local context = M.active_tab_context(ws, tab)
+  local selected_machine_id = ws.selected_machine_id
+  if tab.machine_id ~= nil and selected_machine_id ~= nil
+      and tostring(tab.machine_id) ~= tostring(selected_machine_id) then
+    return "@" .. tostring(context.machine_label)
+  end
+  local selected_project_id = ws.selected_project_id
+  if context.project_id ~= nil and tostring(context.project_id) ~= "" then
+    if selected_project_id == nil or tostring(context.project_id) ~= tostring(selected_project_id) then
+      return "@" .. tostring(context.project_label)
+    end
+    return ""
+  end
+  if selected_project_id ~= nil then
+    return "@?"
+  end
+  return ""
 end
 
 return M

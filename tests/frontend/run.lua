@@ -9,6 +9,8 @@ package.path = tests_dir .. "/?.lua;" .. package.path
 local harness = require("harness")
 require("spec_startup")
 require("spec_workspace")
+require("spec_sidebar")
+require("spec_actions")
 require("spec_dialogs")
 require("spec_terminal_tabs")
 require("spec_status_error")

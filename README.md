@@ -20,11 +20,12 @@ The repository slug uses `herdctl.nvim`; the Lua module and commands use
 - lazy.nvim / LazyVim for the setup shown below. No external Lua dependencies
   are required; the plugin ships its own UI and backend services.
 
-The MVP is already merged in this repository: machine/project/agent explorer,
-local and SSH machine registration, agent detection, project registry,
-manager launch/reconnect, worker discovery by labels, persistent shell tabs,
-health checks, and documentation. Dashboard, Inbox, and GitHub PR views are
-future work; see [Not in this MVP](#not-in-this-mvp).
+The MVP is already merged in this repository: a project-focused sidebar,
+Actions menu, local and SSH machine registration, agent detection, project
+registry, manager launch/reconnect, worker discovery by labels, persistent
+shell tabs, transient messages with full Status details, health checks, and
+documentation. Dashboard, Inbox, and GitHub PR views are future work; see
+[Not in this MVP](#not-in-this-mvp).
 
 ## Install with LazyVim
 
@@ -41,6 +42,12 @@ return {
       -- explorer_width = 40,
       -- notify_errors = true,
       -- auto_insert_terminal = true,
+      -- transient_timeout_ms = 4000,
+      -- keys = {
+      --   explorer = { actions = "p" },
+      --   tabbar = { actions = "p" },
+      --   terminal = { actions = "p" }, -- normal mode only
+      -- },
     },
     config = function(_, opts)
       require("herdrctl").setup(opts)
@@ -113,26 +120,33 @@ services (the check is read-only, does not run `hc`, and checks `PATH` only;
    hnvim .
    ```
 
-   The workspace opens in its own tabpage. If the directory is not registered
-   yet, the explorer marks it unregistered; your normal editor tab is kept.
+   The workspace opens in its own tabpage and keeps your normal editor tab.
+   The sidebar shows only the selected project, its machine label, and that
+   project's manager/workers. If the directory is not registered yet, it shows
+   `Not registered` and `Press a to register`; a transient message appears
+   near the terminal area.
 
-2. Register the project: press `a` in the explorer. The **Register project**
-   dialog is prefilled with the folder name, absolute path, and selected
-   machine. Press `s` to submit. The project is selected and its workers load.
+2. Register the project: press `a` in the sidebar (or `p` then **Register
+   project**). The **Register project** dialog is prefilled with the folder
+   name, absolute path, and selected machine. Press `s` to submit. The project
+   is selected and its workers load.
 
 3. Launch a manager: press `m`. The **Manager setup** dialog detects installed
    coding agents for the selected machine. Choose Agent (and optionally
    Model), then press `s` to launch or reconnect. The manager starts as a
    persistent, labelled Herdr terminal and its attach tab opens.
 
-4. Interact in the terminal. To return to the explorer from terminal mode,
+4. Interact in the terminal. To return to the sidebar from terminal mode,
    press `<C-\><C-n>` (Neovim's terminal escape), then `<C-h>`. Press `t` to
-   create another persistent shell tab.
+   create another persistent shell tab. In terminal normal mode press `p` for
+   the Actions menu (switch project/machine, attach a session, open a shell,
+   status details, help); terminal input keys are untouched.
 
-5. Close the workspace with `q` in the explorer or `:HerdrClose`. You return
+5. Close the workspace with `q` in the sidebar or `:HerdrClose`. You return
    to the editor tab, layout, and cursor state you had before. Closing tabs,
    closing the workspace, or quitting Neovim detaches attachments; it does not
-   kill persistent Herdr sessions.
+   kill persistent Herdr sessions. Reopen and attach them from Actions (`p`)
+   → **Attach session** or from the agent rows.
 
 ## `nvim` vs `hnvim`
 
@@ -153,10 +167,11 @@ All workspace mappings are buffer-local and configurable through `opts.keys`.
 
 | Buffer | Keys |
 | --- | --- |
-| Explorer | `<CR>` activate item/action, `A` add machine, `a` register project, `m` manager setup, `t` new shell tab, `x` close active terminal tab, `<Tab>`/`<S-Tab>` switch terminal tabs, `<C-l>` focus terminal, `r` refresh, `?` help, `q` close workspace |
-| Tab bar | `<CR>` activate tab/`[+]`, `<Tab>`/`<S-Tab>` switch tabs, `<C-h>` explorer, `<C-l>` terminal, `t` new shell, `x` close tab, `q` close workspace |
-| Terminal (normal mode) | `<Tab>`/`<S-Tab>` switch terminal tabs, `<C-h>` explorer; use `<C-\><C-n>` from terminal mode to reach normal mode |
-| Dialogs | `j`/`k` or arrows/`Tab`/`S-Tab` move, `<CR>`/`e` edit text or cycle select, `s`/`<C-s>` submit, `q`/`<Esc>` cancel |
+| Sidebar (explorer) | `<CR>` activate agent row (either line), `p` Actions menu, `A` add machine, `a` register project, `m` manager setup, `t` new shell tab, `x` close active terminal tab, `<Tab>`/`<S-Tab>` switch terminal tabs, `<C-l>` focus terminal, `r` refresh, `?` help, `q` close workspace |
+| Tab bar | `<CR>` activate tab/`[+]`/`Actions`, `p` Actions menu, `<Tab>`/`<S-Tab>` switch tabs, `<C-h>` sidebar, `<C-l>` terminal, `t` new shell, `x` close tab, `q` close workspace |
+| Terminal (normal mode) | `<Tab>`/`<S-Tab>` switch terminal tabs, `<C-h>` sidebar, `p` Actions menu; use `<C-\><C-n>` from terminal mode to reach normal mode (input keys stay untouched) |
+| Actions menu | `j`/`k` or arrows move, `<CR>` choose, `<Esc>`/`q` close and restore focus to the originating window |
+| Dialogs | `j`/`k` or arrows/`Tab`/`S-Tab` move, `<CR>`/`e` edit text or cycle select, `s`/`<C-s>` submit, `q`/`<Esc>` cancel (Status details is read-only with a single `Close` action) |
 
 ### Merged MVP notes and limits
 
@@ -168,20 +183,25 @@ All workspace mappings are buffer-local and configurable through `opts.keys`.
   returned by that filtered query are trusted. This does not adopt arbitrary
   unlabeled terminals; labelled rows with other project IDs or roles (such as
   backend, frontend, or qa) are rejected. Finished terminals are ignored.
-  Live sessions for the selected machine can still be attached directly from
-  the **Sessions** section.
+  Live sessions for the selected machine (including unrelated roles such as
+  shells) can be attached from Actions (`p`) → **Attach session**; attached
+  sessions are marked `(attached)`, and offline/login-required machines show
+  their state and reason when the list is empty.
 - **Project paths and matching:** local project paths are stored as normalized
   absolute paths preserving symlinks; realpath is used for duplicate detection
   and UI matching, not for storage. Requested-path scoring is exact = 2,
   ancestor/prefix = 1, plus +2 when the project belongs to the currently
   selected machine; highest score wins and equal scores keep the first
   registry entry (no longest-prefix guarantee). For nested projects such as
-  `/work/app` and `/work/app/packages/api`, select the intended project
-  explicitly in the explorer if the match is ambiguous.
+  `/work/app` and `/work/app/packages/api`, switch to the intended project
+  explicitly from Actions (`p`) → **Switch project** if the match is ambiguous.
 - **SSH is owned by hc.** Local Add machine relabels the local machine; SSH
   profiles and terminals belong to Herdr Core (`hc`). SSH add does not pass
   `--install`. For interactive SSH login, run the `Run:`/`Hint:` command in an
-  external terminal, then retry or refresh with `r`.
+  external terminal, then retry or refresh with `r`. Workspace errors appear
+  as a transient message near the terminal; Actions (`p`) → **Status details**
+  keeps the full error kind, message, context, field, hint, Run/Login and
+  interactive guidance even when `notify_errors = false`.
 - **Agent detection checks executables only** (`codex`, `claude`, `opencode`,
   `gemini`, `agy`, `aider` by default), not login, model availability, or
   runtime readiness. Candidate overrides use the backend service module's
@@ -191,10 +211,14 @@ All workspace mappings are buffer-local and configurable through `opts.keys`.
   `HERDRCTL_DATA_DIR`; corrupt JSON is preserved
   and reported as `storage_corrupt`. `setup()` has no `hc_path`, `candidates`,
   or `data_dir` keys and `:checkhealth herdrctl` checks `hc` on `PATH` only.
-- **No polling:** refresh with `r`; terminal exit updates the tab status.
-  `<C-\><C-n>` is Neovim's terminal-normal escape, not hc detach; closing a
-  tab/workspace only detaches the local client and never kills persistent
-  sessions.
+- **No polling:** refresh with `r`; terminal exit updates the active tab
+  status. Transient messages appear near the terminal and time out after
+  `transient_timeout_ms`; **Status details** keeps selected project/machine,
+  agents/status, separate active session/address/machine/project (with compact
+  tab tags such as `@demo`, `@Local`, `@?` after context switches), and full
+  errors. `<C-\><C-n>` is Neovim's terminal-normal escape, not hc detach;
+  closing a tab/workspace only detaches the local client and never kills
+  persistent sessions.
 
 The detailed guide covers dialog fields, SSH login handling, worker labels and
 limitations, configuration, persistence, health, troubleshooting, and the

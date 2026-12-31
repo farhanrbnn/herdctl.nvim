@@ -6,6 +6,7 @@ local explorer = require("herdrctl.ui.explorer")
 local tabbar = require("herdrctl.ui.tabbar")
 local terminal = require("herdrctl.ui.terminal")
 local dialogs = require("herdrctl.ui.dialogs")
+local actions = require("herdrctl.ui.actions")
 
 local M = {}
 
@@ -21,6 +22,12 @@ local function next_token(ws, key)
   return ws.tokens[key]
 end
 
+local function invalidate_tokens(ws, ...)
+  for _, key in ipairs({ ... }) do
+    ws.tokens[key] = (ws.tokens[key] or 0) + 1
+  end
+end
+
 local function token_ok(ws, key, token)
   return alive(ws) and ws.tokens[key] == token
 end
@@ -33,23 +40,148 @@ local function selected_project(ws)
   return model.find_by_id(ws.projects or {}, ws.selected_project_id)
 end
 
+local function explicit_project_ids(source)
+  local ids = {}
+  local function add(value)
+    if type(value) == "string" and value ~= "" then
+      table.insert(ids, value)
+    end
+  end
+  if type(source) ~= "table" then
+    return ids
+  end
+  add(source.project_id)
+  add(source.projectId)
+  local labels = type(source.labels) == "table" and source.labels or {}
+  add(labels["herdr.project"])
+  if type(source.raw) == "table" then
+    local raw = source.raw
+    add(raw.project_id)
+    add(raw.projectId)
+    local raw_labels = type(raw.labels) == "table" and raw.labels or {}
+    add(raw_labels["herdr.project"])
+  end
+  return ids
+end
+
+local function project_record_state(record, project_id)
+  local ids = explicit_project_ids(record)
+  if #ids == 0 then
+    return nil
+  end
+  for _, id in ipairs(ids) do
+    if tostring(id) ~= tostring(project_id) then
+      return false
+    end
+  end
+  return true
+end
+
+local function session_matches_selected_project(session, project_id)
+  local labels = session.labels or {}
+  local match = tostring(session.project_id or "") == tostring(project_id)
+    or tostring(labels["herdr.project"] or "") == tostring(project_id)
+  return match
+end
+
+local function enrich_agent_from_sessions(ws, agent)
+  for _, session in ipairs(ws.sessions or {}) do
+    if tostring(session.id) == tostring(agent.session_id or agent.id) then
+      if (agent.machine_id == nil or agent.machine_id == "") and session.machine_id ~= nil then
+        agent.machine_id = session.machine_id
+      end
+      if (agent.model == nil or agent.model == "") and session.model and session.model ~= "" then
+        agent.model = session.model
+      end
+      if (agent.status == nil or agent.status == "" or agent.status == "unknown")
+          and session.status and session.status ~= "unknown" then
+        agent.status = session.status
+        agent.status_raw = session.status_raw
+      end
+      break
+    end
+  end
+end
+
+local function copy_agent(agent)
+  local copy = {}
+  for key, value in pairs(agent) do
+    copy[key] = value
+  end
+  return copy
+end
+
 local function rebuild_agents(ws)
   local project = selected_project(ws)
   local agents = {}
   local seen = {}
   local function push(agent)
+    if project_record_state(agent, project.id) == false then
+      return
+    end
     local key = tostring(agent.role or "") .. "|" .. tostring(agent.session_id or agent.id)
     if not seen[key] then
       seen[key] = true
       table.insert(agents, agent)
     end
   end
-  if project then
+  if not project then
+    ws.agents = agents
+    return
+  end
+
+  local manager_added = false
+  local authoritative_manager = ws.workers_manager
+  if authoritative_manager ~= nil then
+    if project_record_state(authoritative_manager, project.id) == false then
+      authoritative_manager = nil
+    else
+      local manager = copy_agent(authoritative_manager)
+      manager.role = "manager"
+      manager.is_manager = true
+      manager.project_id = manager.project_id or project.id
+      if manager.session_id == nil or manager.session_id == "" then
+        manager.session_id = manager.raw and (manager.raw.address or manager.raw.session_id) or nil
+      end
+      enrich_agent_from_sessions(ws, manager)
+      push(manager)
+      manager_added = true
+    end
+  end
+
+  local hint = ws.manager_hint
+  if not manager_added and hint and tostring(hint.project_id) == tostring(project.id)
+      and type(hint.raw) == "table" then
+    if project_record_state({ raw = hint.raw, project_id = hint.project_id }, project.id) ~= false then
+      local raw = {}
+      for key, value in pairs(hint.raw) do
+        raw[key] = value
+      end
+      raw.kind = raw.kind or raw.agent_kind
+      raw.role = "manager"
+      raw.project_id = project.id
+      if not raw.title or raw.title == "" then
+        raw.title = (type(hint.raw.name) == "string" and hint.raw.name) or nil
+      end
+      local hint_agent = model.agent(raw)
+      hint_agent.role = "manager"
+      hint_agent.is_manager = true
+      hint_agent.project_id = project.id
+      if hint_agent.session_id == nil or hint_agent.session_id == "" then
+        hint_agent.session_id = hint.raw.address or hint.raw.session_id or hint.raw.terminal_id
+      end
+      enrich_agent_from_sessions(ws, hint_agent)
+      push(hint_agent)
+      if seen[tostring(hint_agent.role) .. "|" .. tostring(hint_agent.session_id or hint_agent.id)] then
+        manager_added = true
+      end
+    end
+  end
+
+  if not manager_added then
     for _, session in ipairs(ws.sessions or {}) do
-      local labels = session.labels or {}
-      local project_match = session.project_id == project.id
-        or (session.project_id == nil and labels["herdr.project"] == project.id)
-      if session.role == "manager" and project_match then
+      if session.role == "manager" and session_matches_selected_project(session, project.id)
+          and project_record_state(session, project.id) ~= false then
         local raw = {}
         if type(session.raw) == "table" then
           for key, value in pairs(session.raw) do
@@ -73,45 +205,196 @@ local function rebuild_agents(ws)
         if agent.machine_id == nil and session.machine_id ~= nil then
           agent.machine_id = session.machine_id
         end
-        if agent.model == "" and session.model and session.model ~= "" then
-          agent.model = session.model
-        end
-        if session.status and session.status ~= "unknown" and agent.status == "unknown" then
-          agent.status = session.status
-          agent.status_raw = session.status_raw
-        end
+        enrich_agent_from_sessions(ws, agent)
         push(agent)
       end
     end
-    local hint = ws.manager_hint
-    if hint and hint.project_id == project.id and type(hint.raw) == "table" then
-      local hint_agent = model.agent(hint.raw)
-      hint_agent.role = "manager"
-      hint_agent.is_manager = true
-      hint_agent.project_id = project.id
-      if hint_agent.session_id == nil then
-        hint_agent.session_id = hint.raw.address or hint.raw.session_id or hint.raw.terminal_id
-      end
-      push(hint_agent)
+  end
+
+  for _, worker in ipairs(ws.workers or {}) do
+    local agent = copy_agent(worker)
+    if agent.role == nil or agent.role == "" then
+      agent.role = "worker"
     end
-    for _, worker in ipairs(ws.workers or {}) do
-      local agent = worker
-      for _, session in ipairs(ws.sessions or {}) do
-        if tostring(session.id) == tostring(agent.session_id or agent.id) then
-          if session.status and session.status ~= "unknown" then
-            agent.status = session.status
-            agent.status_raw = session.status_raw
-          end
-          if agent.model == "" and session.model and session.model ~= "" then
-            agent.model = session.model
-          end
-          break
-        end
+    if agent.role == "manager" then
+      if not manager_added then
+        agent.is_manager = true
+        enrich_agent_from_sessions(ws, agent)
+        push(agent)
+        manager_added = true
       end
+    else
+      enrich_agent_from_sessions(ws, agent)
       push(agent)
     end
   end
   ws.agents = agents
+end
+
+local function effective_transient(ws)
+  if ws.last_error and ws.status and ws.status.kind == "error" then
+    local err = ws.last_error
+    return "error", string.format("Error [%s]: %s", tostring(err.kind or "error"), tostring(err.message or ""))
+  end
+  local loading = {}
+  for _, name in ipairs({ "machines", "projects", "workers", "sessions", "agents" }) do
+    if ws.loading and ws.loading[name] then
+      table.insert(loading, name)
+    end
+  end
+  if #loading > 0 then
+    return "info", "Loading " .. table.concat(loading, ", ") .. "..."
+  end
+  local status = ws.status or {}
+  local kind = status.kind or "info"
+  local message = tostring(status.message or "Ready")
+  if kind == "error" then
+    return "error", "Error: " .. message
+  elseif kind == "warn" then
+    return "warn", "Warning: " .. message
+  end
+  return kind, message
+end
+
+local function close_transient_window(ws, clear)
+  if not ws then
+    return
+  end
+  if ws.transient_win and api.nvim_win_is_valid(ws.transient_win) then
+    pcall(api.nvim_win_close, ws.transient_win, true)
+  end
+  if ws.transient_buf and api.nvim_buf_is_valid(ws.transient_buf) then
+    pcall(api.nvim_buf_delete, ws.transient_buf, { force = true })
+  end
+  ws.transient_win = nil
+  ws.transient_buf = nil
+  if clear then
+    ws.transient = nil
+  end
+end
+
+local function transient_group(kind)
+  if kind == "error" then
+    return "DiagnosticError"
+  elseif kind == "warn" then
+    return "DiagnosticWarn"
+  elseif kind == "success" then
+    return "DiagnosticOk"
+  end
+  return "DiagnosticInfo"
+end
+
+local function transient_layout(ws, message)
+  local area_width = api.nvim_win_get_width(ws.area_win)
+  local area_height = api.nvim_win_get_height(ws.area_win)
+  local max_content = math.max(3, area_width - 4)
+  local content_width = math.min(max_content, math.max(6, model.display_width(message) + 2))
+  local outer_width = content_width + 2
+  local outer_height = 3
+  return {
+    content_width = content_width,
+    row = math.max(0, area_height - outer_height),
+    col = math.max(0, area_width - outer_width),
+  }
+end
+
+local function layout_transient_window(ws)
+  local transient = ws.transient
+  if not transient or not ws.transient_win or not api.nvim_win_is_valid(ws.transient_win) then
+    return
+  end
+  if not ws.area_win or not api.nvim_win_is_valid(ws.area_win) then
+    return
+  end
+  local layout = transient_layout(ws, transient.message)
+  local clipped = model.clip_text(transient.message, layout.content_width)
+  if ws.transient_buf and api.nvim_buf_is_valid(ws.transient_buf) then
+    pcall(api.nvim_buf_set_option, ws.transient_buf, "modifiable", true)
+    api.nvim_buf_set_lines(ws.transient_buf, 0, -1, false, { clipped })
+    pcall(api.nvim_buf_set_option, ws.transient_buf, "modifiable", false)
+    local ns = api.nvim_get_namespaces()["herdrctl-transient"]
+    if not ns then
+      ns = api.nvim_create_namespace("herdrctl-transient")
+    end
+    api.nvim_buf_clear_namespace(ws.transient_buf, ns, 0, -1)
+    pcall(api.nvim_buf_set_extmark, ws.transient_buf, ns, 0, 0, {
+      end_col = #clipped,
+      hl_group = transient_group(transient.kind),
+    })
+  end
+  pcall(api.nvim_win_set_config, ws.transient_win, {
+    relative = "win",
+    win = ws.area_win,
+    row = layout.row,
+    col = layout.col,
+    width = layout.content_width,
+    height = 1,
+  })
+end
+
+local function show_transient(ws, kind, message)
+  close_transient_window(ws, false)
+  ws.transient = { kind = kind or "info", message = tostring(message or "") }
+  if not ws.area_win or not api.nvim_win_is_valid(ws.area_win) then
+    return
+  end
+  local buf = api.nvim_create_buf(false, true)
+  vim.bo[buf].bufhidden = "wipe"
+  vim.bo[buf].swapfile = false
+  vim.bo[buf].buflisted = false
+  vim.bo[buf].filetype = "herdrctl-transient"
+  vim.bo[buf].modifiable = false
+  ws.transient_buf = buf
+  local layout = transient_layout(ws, ws.transient.message)
+  local ok, win = pcall(api.nvim_open_win, buf, false, {
+    relative = "win",
+    win = ws.area_win,
+    row = layout.row,
+    col = layout.col,
+    width = layout.content_width,
+    height = 1,
+    style = "minimal",
+    border = "rounded",
+    focusable = false,
+    zindex = 40,
+    noautocmd = true,
+  })
+  if not ok then
+    pcall(api.nvim_buf_delete, buf, { force = true })
+    ws.transient_buf = nil
+    ws.transient = nil
+    return
+  end
+  ws.transient_win = win
+  vim.wo[win].wrap = false
+  vim.wo[win].winhl = "Normal:NormalFloat,FloatBorder:FloatBorder"
+  layout_transient_window(ws)
+end
+
+local function sync_transient(ws)
+  local kind, message = effective_transient(ws)
+  if type(message) ~= "string" or message == "" then
+    return
+  end
+  local key = tostring(kind) .. "\0" .. message
+  if ws._transient_key == key then
+    return
+  end
+  ws._transient_key = key
+  show_transient(ws, kind, message)
+  ws.transient_token = (ws.transient_token or 0) + 1
+  local token = ws.transient_token
+  local timeout = tonumber(config.get().transient_timeout_ms)
+  if timeout == nil then
+    timeout = 4000
+  end
+  if timeout > 0 then
+    vim.defer_fn(function()
+      if alive(ws) and ws.transient_token == token then
+        close_transient_window(ws, true)
+      end
+    end, timeout)
+  end
 end
 
 local function render(ws)
@@ -120,16 +403,22 @@ local function render(ws)
   end
   explorer.render(ws)
   tabbar.render(ws)
+  sync_transient(ws)
+end
+
+local function set_status_state(ws, kind, message, opts)
+  ws.status = { kind = kind or "info", message = tostring(message or "") }
+  if (kind or "info") ~= "error" and not (opts and opts.keep_error) then
+    ws.last_error = nil
+  end
+  ws._transient_key = nil
 end
 
 local function set_status(ws, kind, message)
   if not alive(ws) then
     return
   end
-  ws.status = { kind = kind or "info", message = tostring(message or "") }
-  if kind ~= "error" then
-    ws.last_error = nil
-  end
+  set_status_state(ws, kind, message)
   render(ws)
 end
 
@@ -140,10 +429,7 @@ function M.report_error(ws, err, context)
   local normalized = backend.normalize_error(err) or { kind = "error", message = "Unknown error" }
   normalized.context = context
   ws.last_error = normalized
-  ws.status = {
-    kind = "error",
-    message = tostring(normalized.kind) .. ": " .. tostring(normalized.message),
-  }
+  set_status_state(ws, "error", tostring(normalized.kind) .. ": " .. tostring(normalized.message), { keep_error = true })
   render(ws)
   if config.get().notify_errors ~= false then
     local prefix = context and ("Herdr " .. tostring(context) .. ": ") or "Herdr: "
@@ -171,10 +457,10 @@ local function render_placeholder(ws)
     "herdrctl workspace",
     "",
     "No terminal tab open.",
-    "Press t in the explorer to open a shell tab.",
-    "Select an agent or session to attach to its terminal.",
+    "t  new shell tab    p  Actions",
+    "Select an agent row to attach its terminal.",
     "",
-    ":HerdrClose restores the editor; persistent Herdr sessions stay alive.",
+    ":HerdrClose restores the editor; persistent sessions stay alive.",
   }
   pcall(api.nvim_buf_set_option, buf, "modifiable", true)
   api.nvim_buf_set_lines(buf, 0, -1, false, lines)
@@ -232,7 +518,11 @@ local function notify_detach(tab)
   end)
 end
 
-local function close_dialog_instance(ws)
+local function close_dialog_instance(ws, opts)
+  opts = opts or {}
+  if ws and ws.actions_menu then
+    actions.close(ws, { restore = opts.restore ~= false })
+  end
   if ws and ws.dialog and not ws.dialog.closed then
     ws.dialog:close()
   end
@@ -322,6 +612,21 @@ local function load_projects(ws, opts)
   end)
 end
 
+local function session_machine_matches(session, wanted_machine, selected)
+  if session.machine_id == nil or session.machine_id == "" then
+    return true
+  end
+  local value = tostring(session.machine_id)
+  if wanted_machine ~= nil and value == tostring(wanted_machine) then
+    return true
+  end
+  if selected then
+    return value == tostring(selected.id) or value == tostring(selected.raw_id)
+      or value == tostring(selected.label)
+  end
+  return false
+end
+
 local function load_sessions(ws, opts)
   opts = opts or {}
   local token = next_token(ws, "sessions")
@@ -331,9 +636,18 @@ local function load_sessions(ws, opts)
   if opts.machine_id ~= nil then
     input.machine_id = opts.machine_id
   end
+  local requested_machine = opts.machine_id
   backend.call("sessions", "list", input, function(err, result)
     if not token_ok(ws, "sessions", token) then
       return
+    end
+    local current_machine = selected_machine(ws)
+    if requested_machine ~= nil and ws.selected_machine_id ~= nil and current_machine ~= nil then
+      local current_input = model.input_id(current_machine)
+      if tostring(requested_machine) ~= tostring(current_input)
+          and tostring(requested_machine) ~= tostring(current_machine.id) then
+        return
+      end
     end
     ws.loading.sessions = false
     if err then
@@ -347,18 +661,25 @@ local function load_sessions(ws, opts)
     local normalized = {}
     for index, raw in ipairs(backend.list(result, { "sessions" })) do
       local session = model.session(raw, index)
-      if session.machine_id == nil and opts.machine_id ~= nil then
-        session.machine_id = tostring(opts.machine_id)
+      if not session_machine_matches(session, opts.machine_id, current_machine) then
+        session = nil
       end
-      table.insert(normalized, session)
+      if session then
+        if session.machine_id == nil or session.machine_id == "" then
+          if opts.machine_id ~= nil then
+            session.machine_id = tostring(opts.machine_id)
+          elseif current_machine ~= nil then
+            session.machine_id = tostring(current_machine.id)
+          end
+        end
+        table.insert(normalized, session)
+      end
     end
     ws.sessions = normalized
     rebuild_agents(ws)
+    render(ws)
     if opts.on_done then
       opts.on_done(nil)
-    end
-    if token_ok(ws, "sessions", token) then
-      render(ws)
     end
   end)
 end
@@ -369,23 +690,31 @@ local function load_workers(ws, opts)
   local token = next_token(ws, "workers")
   if not project then
     ws.workers = {}
-    ws.agents = {}
+    ws.workers_manager = nil
     ws.loading.workers = false
+    rebuild_agents(ws)
     render(ws)
     if opts.on_done then
       opts.on_done(nil)
     end
     return
   end
+  local project_id = project.id
+  local project_input = model.input_id(project)
   ws.loading.workers = true
   render(ws)
-  backend.call("projects", "workers", { project_id = model.input_id(project) }, function(err, result)
+  backend.call("projects", "workers", { project_id = project_input }, function(err, result)
     if not token_ok(ws, "workers", token) then
+      return
+    end
+    local current = selected_project(ws)
+    if not current or tostring(current.id) ~= tostring(project_id) then
       return
     end
     ws.loading.workers = false
     if err then
       ws.workers = {}
+      ws.workers_manager = nil
       rebuild_agents(ws)
       M.report_error(ws, err, "projects.workers")
       render(ws)
@@ -396,28 +725,51 @@ local function load_workers(ws, opts)
     end
     local workers = {}
     local seen = {}
-    local function push(raw, fallback_role)
+    local authoritative_manager = nil
+    local function push_worker(raw)
       if type(raw) ~= "table" then
         return
       end
       local agent = model.agent(raw)
-      if (not agent.role or agent.role == "") and fallback_role then
-        agent.role = fallback_role
-        agent.is_manager = fallback_role == "manager" or agent.is_manager
+      if agent.role == nil or agent.role == "" then
+        agent.role = "worker"
       end
-      local key = tostring(agent.role or "") .. "|" .. tostring(agent.session_id or agent.id) .. "|" .. tostring(agent.name)
+      if project_record_state(agent, project_id) == false then
+        return
+      end
+      if agent.role == "manager" then
+        if not authoritative_manager then
+          agent.is_manager = true
+          authoritative_manager = agent
+        end
+        return
+      end
+      agent.role = "worker"
+      agent.is_manager = false
+      local key = tostring(agent.role) .. "|" .. tostring(agent.session_id or agent.id) .. "|" .. tostring(agent.name)
       if not seen[key] then
         seen[key] = true
         table.insert(workers, agent)
       end
     end
-    if type(result) == "table" and result.manager ~= nil then
-      push(result.manager, "manager")
+    if type(result) == "table" and type(result.manager) == "table" then
+      local manager = model.agent(result.manager)
+      if project_record_state(manager, project_id) ~= false then
+        manager.role = "manager"
+        manager.is_manager = true
+        manager.project_id = manager.project_id or project_id
+        if manager.session_id == nil or manager.session_id == "" then
+          manager.session_id = result.manager.address or result.manager.session_id
+            or result.manager.terminal_id
+        end
+        authoritative_manager = manager
+      end
     end
     for _, raw in ipairs(backend.list(result, { "workers", "agents" })) do
-      push(raw, type(raw) == "table" and raw.role or nil)
+      push_worker(raw)
     end
     ws.workers = workers
+    ws.workers_manager = authoritative_manager
     rebuild_agents(ws)
     render(ws)
     if opts.on_done then
@@ -459,6 +811,27 @@ local function load_detected_agents(ws, callback)
   end)
 end
 
+local function apply_project_selection(ws, project)
+  local previous = ws.selected_project_id
+  local next_id = project and project.id or nil
+  if tostring(previous or "") ~= tostring(next_id or "") then
+    ws.selected_project_id = next_id
+    ws.workers = {}
+    ws.workers_manager = nil
+    ws.loading.workers = false
+    invalidate_tokens(ws, "workers")
+    if next_id == nil then
+      ws.manager_hint = nil
+    elseif ws.manager_hint and tostring(ws.manager_hint.project_id) ~= tostring(next_id) then
+      ws.manager_hint = nil
+    end
+  end
+  if project then
+    ws.unregistered_path = nil
+  end
+  rebuild_agents(ws)
+end
+
 local function resolve_project(ws, opts)
   opts = opts or {}
   local machine = selected_machine(ws)
@@ -479,24 +852,32 @@ local function resolve_project(ws, opts)
     end
     if best then
       ws.unregistered_path = nil
-      ws.selected_project_id = best.id
+      local machine_changed = false
       if best.machine_id then
         if not machine or not model.project_belongs_to_machine(best, machine) then
           local owner = model.find_by_id(ws.machines, best.machine_id)
-          if owner then
+          if owner and owner.id ~= ws.selected_machine_id then
             ws.selected_machine_id = owner.id
+            machine_changed = true
           end
         end
       end
+      if machine_changed then
+        ws.sessions = {}
+        ws.projects = { best }
+        load_sessions(ws, { machine_id = model.input_id(best.machine_id and model.find_by_id(ws.machines, best.machine_id) or best) })
+      end
+      apply_project_selection(ws, best)
       return best, true
     end
     ws.unregistered_path = ws.requested_path
-    ws.selected_project_id = nil
+    apply_project_selection(ws, nil)
     return nil, false
   end
   local existing = selected_project(ws)
   if existing and (not machine or model.project_belongs_to_machine(existing, machine)) then
     ws.unregistered_path = nil
+    apply_project_selection(ws, existing)
     return existing, false
   end
   local chosen = nil
@@ -506,10 +887,10 @@ local function resolve_project(ws, opts)
       break
     end
   end
-  ws.selected_project_id = chosen and chosen.id or nil
   if chosen then
     ws.unregistered_path = nil
   end
+  apply_project_selection(ws, chosen)
   return chosen, false
 end
 
@@ -526,16 +907,14 @@ local function reload_machine_data(ws, opts)
       end
       if err then
         ws.workers = {}
+        ws.workers_manager = nil
         rebuild_agents(ws)
         render(ws)
         return
       end
       local project = resolve_project(ws, { apply_requested_path = opts.apply_requested_path == true })
       if opts.status and not ws.last_error then
-        ws.status = {
-          kind = opts.status_kind or "info",
-          message = opts.status,
-        }
+        set_status_state(ws, opts.status_kind or "info", opts.status)
       end
       rebuild_agents(ws)
       render(ws)
@@ -543,6 +922,7 @@ local function reload_machine_data(ws, opts)
         load_workers(ws)
       else
         ws.workers = {}
+        ws.workers_manager = nil
         rebuild_agents(ws)
       end
     end,
@@ -566,6 +946,7 @@ local function initial_load(ws)
           end
           if projects_err then
             ws.workers = {}
+            ws.workers_manager = nil
             rebuild_agents(ws)
             render(ws)
             return
@@ -573,14 +954,11 @@ local function initial_load(ws)
           local project = resolve_project(ws, { apply_requested_path = true })
           if not ws.last_error and not machine_err then
             if project then
-              ws.status = { kind = "info", message = "Project: " .. project.name }
+              set_status_state(ws, "info", "Project: " .. project.name)
             elseif ws.unregistered_path then
-              ws.status = {
-                kind = "warn",
-                message = "Project not registered: " .. ws.unregistered_path .. " (press a to add)",
-              }
+              set_status_state(ws, "warn", "Project not registered: " .. ws.unregistered_path .. " (press a to add)")
             else
-              ws.status = { kind = "info", message = "No projects registered" }
+              set_status_state(ws, "info", "No projects registered")
             end
           end
           rebuild_agents(ws)
@@ -589,6 +967,7 @@ local function initial_load(ws)
             load_workers(ws)
           else
             ws.workers = {}
+            ws.workers_manager = nil
             rebuild_agents(ws)
           end
         end,
@@ -614,6 +993,9 @@ local function bind_explorer_maps(ws)
   map(keys.activate, function()
     M.activate_current_row()
   end, "Herdr: activate item")
+  map(keys.actions, function()
+    M.open_actions_menu()
+  end, "Herdr: actions menu")
   map(keys.add_project, function()
     M.open_project_dialog()
   end, "Herdr: register project")
@@ -672,8 +1054,13 @@ local function bind_tabbar_maps(ws)
       M.select_terminal_tab(span.id, { focus = true, insert = true })
     elseif span.type == "new_shell" then
       M.new_shell_tab()
+    elseif span.type == "actions" then
+      M.open_actions_menu()
     end
   end, "Herdr: open tab")
+  map("n", keys.actions, function()
+    M.open_actions_menu()
+  end, "Herdr: actions menu")
   map("n", keys.next_terminal, function()
     M.select_relative_terminal(1)
   end, "Herdr: next terminal tab")
@@ -697,6 +1084,32 @@ local function bind_tabbar_maps(ws)
   end, "Herdr: close workspace")
 end
 
+local function apply_explorer_width(ws)
+  if not ws or not ws.explorer_win or not api.nvim_win_is_valid(ws.explorer_win) then
+    return nil
+  end
+  local configured = tonumber(config.get().explorer_width) or 40
+  local max_width = math.max(24, vim.o.columns - 24)
+  local width = math.min(math.max(24, configured), max_width)
+  pcall(api.nvim_win_set_width, ws.explorer_win, width)
+  return width
+end
+
+function M.handle_resize(ws, opts)
+  ws = ws or state
+  if not alive(ws) then
+    return false
+  end
+  opts = opts or {}
+  if opts.reapply_width ~= false then
+    apply_explorer_width(ws)
+  end
+  render(ws)
+  actions.refresh(ws)
+  layout_transient_window(ws)
+  return true
+end
+
 local function setup_lifecycle(ws)
   local group = api.nvim_create_augroup("HerdrctlWorkspaceLifecycle", { clear = true })
   ws.lifecycle_group = group
@@ -705,13 +1118,8 @@ local function setup_lifecycle(ws)
     callback = function()
       vim.schedule(function()
         if state == ws and ws.open and not api.nvim_tabpage_is_valid(ws.tabpage) then
-          local dialogs_to_close = ws.dialog
-          ws.dialog = nil
-          if dialogs_to_close and not dialogs_to_close.closed then
-            pcall(function()
-              dialogs_to_close:close()
-            end)
-          end
+          close_dialog_instance(ws, { restore = false })
+          close_transient_window(ws, true)
           for _, tab in ipairs(ws.terminals or {}) do
             notify_detach(tab)
           end
@@ -726,6 +1134,26 @@ local function setup_lifecycle(ws)
               pcall(api.nvim_buf_delete, buf, { force = true })
             end
           end
+        end
+      end)
+    end,
+  })
+  api.nvim_create_autocmd("VimResized", {
+    group = group,
+    callback = function()
+      vim.schedule(function()
+        if alive(ws) then
+          M.handle_resize(ws, { reapply_width = true })
+        end
+      end)
+    end,
+  })
+  api.nvim_create_autocmd("WinResized", {
+    group = group,
+    callback = function()
+      vim.schedule(function()
+        if alive(ws) then
+          M.handle_resize(ws, { reapply_width = false })
         end
       end)
     end,
@@ -757,8 +1185,8 @@ local function build_view(ws, opts)
   vim.wo[explorer_win].signcolumn = "no"
   vim.wo[explorer_win].foldcolumn = "0"
   vim.wo[explorer_win].foldenable = false
-  vim.wo[explorer_win].wrap = true
-  vim.wo[explorer_win].linebreak = true
+  vim.wo[explorer_win].wrap = false
+  vim.wo[explorer_win].linebreak = false
   vim.wo[explorer_win].cursorline = true
   vim.wo[explorer_win].list = false
 
@@ -783,12 +1211,6 @@ local function build_view(ws, opts)
   vim.wo[area_win].signcolumn = "no"
   vim.wo[area_win].foldcolumn = "0"
 
-  local width = tonumber(config.get().explorer_width) or 40
-  local max_width = math.max(24, vim.o.columns - 24)
-  width = math.min(math.max(24, width), max_width)
-  pcall(api.nvim_win_set_width, explorer_win, width)
-  pcall(api.nvim_win_set_buf, area_win, placeholder_buf)
-
   ws.tabpage = api.nvim_get_current_tabpage()
   ws.original_tabpage = original_tab
   ws.area_win = area_win
@@ -798,6 +1220,8 @@ local function build_view(ws, opts)
   ws.tabbar_win = tabbar_win
   ws.tabbar_buf = tabbar_buf
   ws.build_id = tab_counter
+  apply_explorer_width(ws)
+  pcall(api.nvim_win_set_buf, area_win, placeholder_buf)
 
   render_placeholder(ws)
   bind_explorer_maps(ws)
@@ -826,7 +1250,7 @@ function M.open(opts)
     focus_explorer(state)
     if requested and state.requested_path ~= requested then
       state.requested_path = requested
-      if #state.projects > 0 and not state.loading.projects then
+      if not state.loading.projects then
         local project = resolve_project(state, { apply_requested_path = true })
         if project then
           set_status(state, "info", "Project: " .. project.name)
@@ -851,6 +1275,7 @@ function M.open(opts)
     machines = {},
     projects = {},
     workers = {},
+    workers_manager = nil,
     agents = {},
     sessions = {},
     detected_agents = {},
@@ -864,6 +1289,12 @@ function M.open(opts)
     last_error = nil,
     tokens = {},
     dialog = nil,
+    actions_menu = nil,
+    transient = nil,
+    transient_win = nil,
+    transient_buf = nil,
+    _transient_key = nil,
+    transient_token = 0,
     explorer_rows = {},
     explorer_lines = {},
     tabbar_spans = {},
@@ -887,7 +1318,9 @@ function M.close()
   end
   ws.open = false
   state = nil
-  close_dialog_instance(ws)
+  ws.transient_token = (ws.transient_token or 0) + 1
+  close_dialog_instance(ws, { restore = false })
+  close_transient_window(ws, true)
   detach_all(ws)
   terminal.close_all(ws)
   local tab = ws.tabpage
@@ -927,8 +1360,11 @@ function M.refresh()
   end
   ws.last_error = nil
   ws.workers = {}
+  ws.workers_manager = nil
+  ws.loading.workers = false
   ws.manager_hint = nil
-  ws.status = { kind = "info", message = "Refreshing..." }
+  invalidate_tokens(ws, "workers")
+  set_status_state(ws, "info", "Refreshing...")
   render(ws)
   load_machines(ws, {
     on_done = function(err)
@@ -946,13 +1382,14 @@ function M.refresh()
           end
           if project_err then
             ws.workers = {}
+            ws.workers_manager = nil
             rebuild_agents(ws)
             render(ws)
             return
           end
           local project = resolve_project(ws, { apply_requested_path = false })
           if not err and not project_err and not ws.last_error then
-            ws.status = { kind = "success", message = "Workspace refreshed" }
+            set_status_state(ws, "success", "Workspace refreshed")
           end
           rebuild_agents(ws)
           render(ws)
@@ -960,6 +1397,7 @@ function M.refresh()
             load_workers(ws)
           else
             ws.workers = {}
+            ws.workers_manager = nil
             rebuild_agents(ws)
           end
         end,
@@ -981,17 +1419,24 @@ function M.select_machine(machine_id)
   if ws.selected_machine_id == machine.id then
     return true
   end
+  invalidate_tokens(ws, "projects", "sessions", "workers", "agents")
   ws.selected_machine_id = machine.id
   ws.selected_project_id = nil
+  ws.projects = {}
   ws.workers = {}
+  ws.workers_manager = nil
+  ws.loading.workers = false
   ws.manager_hint = nil
   ws.agents = {}
   ws.sessions = {}
   ws.unregistered_path = nil
   ws.selection_user_set = true
-  ws.status = { kind = "info", message = "Machine: " .. machine.label }
+  set_status_state(ws, "info", "Machine: " .. model.machine_label(machine, machine.id))
   render(ws)
-  reload_machine_data(ws, { apply_requested_path = false, status = "Machine: " .. machine.label })
+  reload_machine_data(ws, {
+    apply_requested_path = false,
+    status = "Machine: " .. model.machine_label(machine, machine.id),
+  })
   return true
 end
 
@@ -1000,22 +1445,35 @@ function M.select_project(project_id)
   if not alive(ws) then
     return false
   end
+  if project_id == nil or project_id == "" then
+    invalidate_tokens(ws, "workers")
+    ws.loading.workers = false
+    apply_project_selection(ws, nil)
+    ws.unregistered_path = nil
+    set_status(ws, "info", "No project selected")
+    return true
+  end
   local project = model.find_by_id(ws.projects, project_id)
   if not project then
     return false
   end
+  invalidate_tokens(ws, "workers")
   ws.selected_project_id = project.id
   ws.unregistered_path = nil
   ws.selection_user_set = true
   ws.workers = {}
-  if ws.manager_hint and ws.manager_hint.project_id ~= project.id then
+  ws.workers_manager = nil
+  if ws.manager_hint and tostring(ws.manager_hint.project_id) ~= tostring(project.id) then
     ws.manager_hint = nil
   end
   local machine = selected_machine(ws)
   if project.machine_id and (not machine or not model.project_belongs_to_machine(project, machine)) then
     local owner = model.find_by_id(ws.machines, project.machine_id)
-    if owner then
+    if owner and owner.id ~= ws.selected_machine_id then
       ws.selected_machine_id = owner.id
+      ws.sessions = {}
+      ws.agents = {}
+      invalidate_tokens(ws, "sessions")
       load_sessions(ws, { machine_id = model.input_id(owner) })
     end
   end
@@ -1131,7 +1589,7 @@ end
 
 local function resolve_and_open_session(ws, session, opts, callback)
   callback = callback or function() end
-  local existing = terminal.find_by_session(ws, session.id)
+  local existing = terminal.find_by_session(ws, session.id, session.machine_id)
   if existing and api.nvim_buf_is_valid(existing.buf) then
     terminal.select(ws, existing.id, opts or {})
     render(ws)
@@ -1142,7 +1600,7 @@ local function resolve_and_open_session(ws, session, opts, callback)
     if not alive(ws) then
       return
     end
-    local found = terminal.find_by_session(ws, resolved.id)
+    local found = terminal.find_by_session(ws, resolved.id, resolved.machine_id)
     if found and api.nvim_buf_is_valid(found.buf) then
       terminal.select(ws, found.id, opts or {})
       render(ws)
@@ -1162,6 +1620,10 @@ local function resolve_and_open_session(ws, session, opts, callback)
     return
   end
   if session.id and session.id ~= "" then
+    local base_raw = session.raw or {}
+    local original_project_id = session.project_id or base_raw.project_id
+    local original_project_name = session.project_name or base_raw.project_name
+    local original_machine_id = session.machine_id or base_raw.machine_id
     local input = { id = session.raw_id ~= nil and session.raw_id or session.id }
     if session.machine_id then
       input.machine_id = session.machine_id
@@ -1182,7 +1644,13 @@ local function resolve_and_open_session(ws, session, opts, callback)
         merged.cwd = session.cwd
       end
       if not merged.machine_id then
-        merged.machine_id = session.machine_id
+        merged.machine_id = original_machine_id
+      end
+      if not merged.project_id and original_project_id ~= nil then
+        merged.project_id = original_project_id
+      end
+      if (not merged.project_name or merged.project_name == "") and original_project_name then
+        merged.project_name = original_project_name
       end
       open_resolved(merged)
     end)
@@ -1228,6 +1696,12 @@ function M.new_shell_tab()
     if session.machine_id == nil and input.machine_id ~= nil then
       session.machine_id = tostring(input.machine_id)
     end
+    if project then
+      session.project_id = project.id
+      session.project_name = project.name
+      session.raw.project_id = project.id
+      session.raw.project_name = project.name
+    end
     resolve_and_open_session(ws, session, { focus = true, insert = true }, function(open_err, tab, reused)
       if not alive(ws) then
         return
@@ -1251,6 +1725,15 @@ function M.open_session_tab(session, opts)
   local machine = selected_machine(ws)
   if session.machine_id == nil and machine then
     session.machine_id = tostring(model.input_id(machine))
+  end
+  if session.project_id ~= nil and (session.project_name == nil or session.project_name == "") then
+    local project = model.find_by_id(ws.projects or {}, session.project_id)
+    if project then
+      session.project_name = project.name
+      if type(session.raw) == "table" then
+        session.raw.project_name = project.name
+      end
+    end
   end
   resolve_and_open_session(ws, session, opts or { focus = true, insert = true }, function(err, tab, reused)
     if not alive(ws) then
@@ -1285,8 +1768,12 @@ function M.open_agent_terminal(agent, opts)
   raw.role = raw.role or agent.role
   raw.model = raw.model or agent.model
   raw.status = raw.status or agent.status
-  raw.machine_id = raw.machine_id or agent.machine_id or (selected_machine(ws) and ws.selected_machine_id)
+  raw.machine_id = raw.machine_id or agent.machine_id or ws.selected_machine_id
   local project = selected_project(ws)
+  raw.project_id = raw.project_id or agent.project_id or (project and project.id)
+  if not raw.project_name or raw.project_name == "" then
+    raw.project_name = project and project.name or ""
+  end
   raw.cwd = raw.cwd or (project and project.path or nil)
   local session = model.session(raw)
   local has_session_identifier = agent.session_id ~= nil or raw.session_id ~= nil or raw.terminal_id ~= nil
@@ -1392,17 +1879,21 @@ function M.open_machine_dialog()
           end
           local selected = selected_machine(ws)
           if selected then
+            invalidate_tokens(ws, "projects", "sessions", "workers", "agents")
             ws.selected_project_id = nil
+            ws.projects = {}
             ws.workers = {}
+            ws.workers_manager = nil
+            ws.manager_hint = nil
             ws.agents = {}
             ws.sessions = {}
             ws.unregistered_path = nil
             ws.last_error = nil
-            ws.status = { kind = "success", message = "Machine added: " .. selected.label }
+            set_status_state(ws, "success", "Machine added: " .. model.machine_label(selected, selected.id))
             render(ws)
             reload_machine_data(ws, {
               apply_requested_path = false,
-              status = "Machine added: " .. selected.label,
+              status = "Machine added: " .. model.machine_label(selected, selected.id),
               status_kind = "success",
             })
           else
@@ -1450,14 +1941,27 @@ function M.open_project_dialog(ctx)
         owner = model.find_by_id(ws.machines, project.machine_id)
       end
       owner = owner or selected_machine(ws)
+      local machine_changed = false
       if owner then
+        machine_changed = ws.selected_machine_id ~= nil and ws.selected_machine_id ~= owner.id
         ws.selected_machine_id = owner.id
       end
       ws.unregistered_path = nil
       ws.last_error = nil
-      ws.status = { kind = "success", message = "Project registered: " .. project.name }
       ws.selection_user_set = true
-      render(ws)
+      ws.selected_project_id = nil
+      ws.workers = {}
+      ws.workers_manager = nil
+      ws.manager_hint = nil
+      invalidate_tokens(ws, "workers")
+      if machine_changed then
+        ws.sessions = {}
+        ws.agents = {}
+        invalidate_tokens(ws, "sessions")
+        load_sessions(ws, { machine_id = owner and model.input_id(owner) or nil })
+      end
+      rebuild_agents(ws)
+      set_status(ws, "success", "Project registered: " .. project.name)
       load_projects(ws, {
         machine_id = owner and model.input_id(owner) or nil,
         on_done = function(err)
@@ -1477,9 +1981,11 @@ function M.open_project_dialog(ctx)
             found = project
             table.insert(ws.projects, project)
           end
-          ws.selected_project_id = found.id
+          apply_project_selection(ws, found)
           ws.unregistered_path = nil
           ws.workers = {}
+          ws.workers_manager = nil
+          invalidate_tokens(ws, "workers")
           rebuild_agents(ws)
           render(ws)
           load_workers(ws)
@@ -1517,6 +2023,8 @@ local function open_manager_session_from_result(ws, project, manager, result)
   copy.role = copy.role or "manager"
   copy.model = copy.model or manager.model
   copy.machine_id = copy.machine_id or ws.selected_machine_id
+  copy.project_id = copy.project_id or project.id
+  copy.project_name = copy.project_name or project.name
   copy.cwd = copy.cwd or project.path
   local session = model.session(copy)
   if not session.id and not model.has_usable_command(session) then
@@ -1531,8 +2039,7 @@ local function open_manager_session_from_result(ws, project, manager, result)
       return
     end
     local prefix = reused and "Focused manager terminal: " or "Opened manager terminal: "
-    ws.status = { kind = "success", message = prefix .. tostring(tab.title or tab.id) }
-    render(ws)
+    set_status(ws, "success", prefix .. tostring(tab.title or tab.id))
   end)
   return true
 end
@@ -1603,6 +2110,7 @@ function M.open_manager_dialog()
       end
       manager.is_manager = true
       ws.manager_hint = { project_id = project.id, raw = vim.deepcopy(raw) }
+      ws.workers_manager = nil
       local reconnected = type(result) == "table" and result.reconnected == true
       local launched = type(result) == "table" and result.launched == true
       local message
@@ -1614,7 +2122,8 @@ function M.open_manager_dialog()
         message = "Manager ready: " .. manager.name
       end
       ws.last_error = nil
-      ws.status = { kind = "success", message = message }
+      set_status_state(ws, "success", message)
+      rebuild_agents(ws)
       render(ws)
       local machine = selected_machine(ws)
       load_workers(ws)
@@ -1657,7 +2166,7 @@ function M.open_manager_dialog()
         message = "No installed agents detected on this machine",
       })
       if not ws.last_error then
-        ws.status = { kind = "warn", message = "No installed agents detected" }
+        set_status_state(ws, "warn", "No installed agents detected")
         render(ws)
       end
     elseif dialog.error and dialog.error.kind == "agents_not_found" then
@@ -1683,6 +2192,66 @@ function M.open_help_dialog()
   })
   ws.dialog = dialog
   return dialog
+end
+
+function M.open_status_details()
+  local ws = state
+  if not alive(ws) then
+    return nil
+  end
+  close_dialog_instance(ws)
+  local dialog
+  dialog = dialogs.open_status_details(ws, {
+    on_close = function()
+      if ws.dialog == dialog then
+        ws.dialog = nil
+      end
+    end,
+  })
+  ws.dialog = dialog
+  return dialog
+end
+
+function M.open_actions_menu()
+  local ws = state
+  if not alive(ws) then
+    return nil
+  end
+  if ws.dialog and not ws.dialog.closed then
+    close_dialog_instance(ws)
+  end
+  return actions.open(ws)
+end
+
+function M.close_actions_menu()
+  local ws = state
+  if not alive(ws) then
+    return false
+  end
+  actions.close(ws)
+  return true
+end
+
+function M.fetch_sessions(callback)
+  callback = callback or function() end
+  local ws = state
+  if not alive(ws) then
+    callback({ kind = "workspace_closed", message = "Workspace is closed" }, {})
+    return false
+  end
+  local machine = selected_machine(ws)
+  local machine_input = machine and model.input_id(machine) or ws.selected_machine_id
+  load_sessions(ws, {
+    machine_id = machine_input,
+    on_done = function(err)
+      if not alive(ws) then
+        callback(err or { kind = "workspace_closed", message = "Workspace is closed" }, {})
+        return
+      end
+      callback(err, ws.sessions or {})
+    end,
+  })
+  return true
 end
 
 function M.close_dialog()
