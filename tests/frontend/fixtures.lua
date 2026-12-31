@@ -1,0 +1,554 @@
+local M = {}
+
+local function deep(value)
+  if value == nil then
+    return nil
+  end
+  return vim.deepcopy(value)
+end
+
+function M.make(opts)
+  opts = opts or {}
+  local calls = {}
+  local state = {
+    errors = opts.errors or {},
+  }
+
+  local function record(service, method, input)
+    table.insert(calls, {
+      service = service,
+      method = method,
+      input = deep(input or {}),
+    })
+  end
+
+  local function respond(cb, err, result, key)
+    local deliver = function()
+      cb(deep(err), deep(result))
+    end
+    if opts.sync then
+      deliver()
+    else
+      vim.schedule(deliver)
+    end
+  end
+
+  local function maybe_error(service, method, cb)
+    local err = state.errors[service .. "." .. method]
+    if err then
+      respond(cb, err, nil)
+      return true
+    end
+    return false
+  end
+
+  state.machines = deep(opts.machines or {
+    {
+      id = "local",
+      label = "Local",
+      name = "test-host",
+      kind = "local",
+      target = "local",
+      state = "connected",
+      status = "connected",
+      online = true,
+    },
+    {
+      id = "prod",
+      label = "prod",
+      name = "prod",
+      kind = "ssh",
+      target = "me@prod",
+      state = "offline",
+      status = "offline",
+      online = false,
+    },
+  })
+
+  state.projects = deep(opts.projects or {
+    { id = "p-demo", name = "demo", path = "/tmp/herdr-demo", machine_id = "local" },
+    { id = "p-other", name = "other", path = "/tmp/herdr-other", machine_id = "local" },
+    { id = "p-remote", name = "remote", path = "/srv/remote", machine_id = "prod" },
+  })
+
+  state.workers = deep(opts.workers or {
+    {
+      id = "t-worker-1",
+      address = "t-worker-1",
+      name = "worker-1",
+      title = "worker-1",
+      kind = "worker",
+      role = "worker",
+      agent_kind = "codex",
+      agent = "codex",
+      model = "gpt-5",
+      status = "working",
+      project_id = "p-demo",
+      machine_id = "local",
+      labels = {
+        ["herdr.project"] = "p-demo",
+        ["herdr.role"] = "worker",
+        ["herdr.agent"] = "codex",
+        ["herdr.model"] = "gpt-5",
+      },
+    },
+    {
+      id = "t-worker-2",
+      address = "t-worker-2",
+      name = "worker-2",
+      title = "worker-2",
+      kind = "worker",
+      role = "worker",
+      agent_kind = "opencode",
+      agent = "opencode",
+      model = "deepseek",
+      status = "blocked",
+      project_id = "p-demo",
+      machine_id = "local",
+      labels = {
+        ["herdr.project"] = "p-demo",
+        ["herdr.role"] = "worker",
+        ["herdr.agent"] = "opencode",
+        ["herdr.model"] = "deepseek",
+      },
+    },
+    {
+      id = "t-worker-3",
+      address = "t-worker-3",
+      name = "worker-3",
+      title = "worker-3",
+      kind = "worker",
+      role = "worker",
+      agent_kind = "agy",
+      agent = "agy",
+      model = "gemini",
+      status = "done",
+      project_id = "p-other",
+      machine_id = "local",
+      labels = {
+        ["herdr.project"] = "p-other",
+        ["herdr.role"] = "worker",
+        ["herdr.agent"] = "agy",
+        ["herdr.model"] = "gemini",
+      },
+    },
+  })
+
+  state.sessions = deep(opts.sessions or {
+    {
+      id = "t-manager",
+      address = "t-manager",
+      name = "demo manager",
+      title = "demo manager",
+      kind = "manager",
+      role = "manager",
+      agent_kind = "codex",
+      agent = "codex",
+      model = "gpt-5",
+      status = "working",
+      project_id = "p-demo",
+      machine_id = "local",
+      persistent = true,
+      labels = {
+        ["herdr.project"] = "p-demo",
+        ["herdr.role"] = "manager",
+        ["herdr.kind"] = "manager",
+        ["herdr.agent"] = "codex",
+        ["herdr.model"] = "gpt-5",
+      },
+    },
+    {
+      id = "t-worker-1",
+      address = "t-worker-1",
+      name = "worker-1",
+      title = "worker-1",
+      kind = "worker",
+      role = "worker",
+      agent_kind = "codex",
+      agent = "codex",
+      model = "gpt-5",
+      status = "working",
+      project_id = "p-demo",
+      machine_id = "local",
+      persistent = true,
+      labels = {
+        ["herdr.project"] = "p-demo",
+        ["herdr.role"] = "worker",
+        ["herdr.agent"] = "codex",
+      },
+    },
+    {
+      id = "t-old-shell",
+      address = "t-old-shell",
+      name = "old shell",
+      title = "old shell",
+      kind = "shell",
+      role = "shell",
+      status = "idle",
+      machine_id = "local",
+      persistent = true,
+      labels = { ["herdr.kind"] = "shell" },
+    },
+  })
+
+  state.detected_agents = deep(opts.agents or {
+    {
+      id = "codex",
+      kind = "codex",
+      name = "Codex",
+      command = "codex",
+      installed = true,
+      available = true,
+      models = { "gpt-5-codex" },
+    },
+    {
+      id = "opencode",
+      kind = "opencode",
+      name = "OpenCode",
+      command = "opencode",
+      installed = true,
+      available = true,
+      models = { "deepseek-v4.1-flash" },
+    },
+  })
+
+  local shell_counter = 0
+  local manager_counter = 0
+
+  local services = {}
+
+  services.machines = {
+    list = function(input, cb)
+      record("machines", "list", input)
+      if maybe_error("machines", "list", cb) then
+        return
+      end
+      respond(cb, nil, { machines = deep(state.machines) })
+    end,
+    status = function(input, cb)
+      record("machines", "status", input)
+      if maybe_error("machines", "status", cb) then
+        return
+      end
+      local wanted = input and input.id
+      for _, machine in ipairs(state.machines) do
+        if machine.id == wanted or machine.label == wanted then
+          respond(cb, nil, deep(machine))
+          return
+        end
+      end
+      respond(cb, { kind = "machine_unknown", message = "Machine not found: " .. tostring(wanted) })
+    end,
+    add = function(input, cb)
+      record("machines", "add", input)
+      if maybe_error("machines", "add", cb) then
+        return
+      end
+      local label = type(input) == "table" and input.label or ""
+      if type(label) ~= "string" or label == "" then
+        respond(cb, { kind = "invalid_input", message = "Machine label is required.", field = "label" })
+        return
+      end
+      local kind = input.kind or "local"
+      if kind == "local" then
+        local machine = nil
+        for _, item in ipairs(state.machines) do
+          if item.id == "local" then
+            item.label = label
+            machine = item
+            break
+          end
+        end
+        if not machine then
+          machine = {
+            id = "local",
+            label = label,
+            name = "test-host",
+            kind = "local",
+            target = "local",
+            state = "connected",
+            status = "connected",
+          }
+          table.insert(state.machines, 1, machine)
+        end
+        respond(cb, nil, deep(machine))
+        return
+      end
+      if type(input.target) ~= "string" or input.target == "" then
+        respond(cb, { kind = "invalid_input", message = "SSH target is required for an SSH machine.", field = "target" })
+        return
+      end
+      local machine = {
+        id = label,
+        label = label,
+        name = label,
+        kind = "ssh",
+        target = input.target,
+        state = "connected",
+        status = "connected",
+        online = true,
+      }
+      table.insert(state.machines, machine)
+      respond(cb, nil, deep(machine))
+    end,
+  }
+
+  services.projects = {
+    list = function(input, cb)
+      record("projects", "list", input)
+      if maybe_error("projects", "list", cb) then
+        return
+      end
+      local machine_id = type(input) == "table" and input.machine_id or nil
+      local projects = {}
+      for _, project in ipairs(state.projects) do
+        local project_machine = project.machine_id or "local"
+        if machine_id == nil or machine_id == "" or project_machine == machine_id then
+          table.insert(projects, deep(project))
+        end
+      end
+      respond(cb, nil, { projects = projects })
+    end,
+    add = function(input, cb)
+      record("projects", "add", input)
+      if maybe_error("projects", "add", cb) then
+        return
+      end
+      local name = type(input) == "table" and input.name or ""
+      local path = type(input) == "table" and input.path or ""
+      if name == "" or path == "" then
+        respond(cb, { kind = "invalid_input", message = "Project name and path are required." })
+        return
+      end
+      local project = {
+        id = "p-new-" .. tostring(#state.projects + 1),
+        name = name,
+        path = path,
+        machine_id = (type(input) == "table" and input.machine_id) or "local",
+      }
+      table.insert(state.projects, project)
+      respond(cb, nil, deep(project))
+    end,
+    launch_manager = function(input, cb)
+      record("projects", "launch_manager", input)
+      if maybe_error("projects", "launch_manager", cb) then
+        return
+      end
+      local project = nil
+      for _, item in ipairs(state.projects) do
+        if item.id == input.project_id then
+          project = item
+          break
+        end
+      end
+      if not project then
+        respond(cb, { kind = "not_found", message = "Project not found: " .. tostring(input.project_id) })
+        return
+      end
+      local existing = nil
+      for _, session in ipairs(state.sessions) do
+        if session.role == "manager" and session.project_id == project.id then
+          existing = session
+          break
+        end
+      end
+      if existing then
+        respond(cb, nil, {
+          manager = deep(existing),
+          launched = false,
+          reconnected = true,
+        })
+        return
+      end
+      local agent_kind = input.agent_kind or "codex"
+      local model = input.model
+      if model == nil or model == "" then
+        model = agent_kind == "codex" and "gpt-5-codex" or "deepseek-v4.1-flash"
+      end
+      manager_counter = manager_counter + 1
+      local id = "t-manager-" .. tostring(manager_counter)
+      local manager = {
+        id = id,
+        address = id,
+        name = "herdr-mgr-" .. project.id,
+        title = project.name .. " manager",
+        kind = "manager",
+        role = "manager",
+        agent_kind = agent_kind,
+        agent = agent_kind,
+        model = model,
+        status = "working",
+        project_id = project.id,
+        machine_id = project.machine_id or "local",
+        persistent = true,
+        cwd = project.path,
+        labels = {
+          ["herdr.project"] = project.id,
+          ["herdr.role"] = "manager",
+          ["herdr.kind"] = "manager",
+          ["herdr.agent"] = agent_kind,
+          ["herdr.model"] = model,
+        },
+      }
+      table.insert(state.sessions, manager)
+      respond(cb, nil, {
+        manager = deep(manager),
+        launched = true,
+        reconnected = false,
+      })
+    end,
+    workers = function(input, cb)
+      record("projects", "workers", input)
+      if maybe_error("projects", "workers", cb) then
+        return
+      end
+      local found = false
+      for _, project in ipairs(state.projects) do
+        if project.id == input.project_id then
+          found = true
+          break
+        end
+      end
+      if not found then
+        respond(cb, { kind = "not_found", message = "Project not found: " .. tostring(input.project_id) })
+        return
+      end
+      local workers = {}
+      for _, worker in ipairs(state.workers) do
+        if worker.project_id == input.project_id then
+          table.insert(workers, deep(worker))
+        end
+      end
+      respond(cb, nil, { workers = workers })
+    end,
+  }
+
+  services.agents = {
+    detect = function(input, cb)
+      record("agents", "detect", input)
+      if maybe_error("agents", "detect", cb) then
+        return
+      end
+      local machine_id = (type(input) == "table" and input.machine_id) or "local"
+      local agents = {}
+      for _, agent in ipairs(state.detected_agents) do
+        local copy = deep(agent)
+        copy.machine_id = machine_id
+        table.insert(agents, copy)
+      end
+      respond(cb, nil, { agents = agents })
+    end,
+  }
+
+  services.sessions = {
+    list = function(input, cb)
+      record("sessions", "list", input)
+      if maybe_error("sessions", "list", cb) then
+        return
+      end
+      local machine_id = type(input) == "table" and input.machine_id or nil
+      local sessions = {}
+      for _, session in ipairs(state.sessions) do
+        if machine_id == nil or machine_id == "" or machine_id == "all"
+            or session.machine_id == machine_id then
+          table.insert(sessions, deep(session))
+        end
+      end
+      respond(cb, nil, { sessions = sessions })
+    end,
+    create = function(input, cb)
+      record("sessions", "create", input)
+      if maybe_error("sessions", "create", cb) then
+        return
+      end
+      shell_counter = shell_counter + 1
+      local id = "t-shell-" .. tostring(shell_counter)
+      local session = {
+        id = id,
+        address = id,
+        name = "herdr-shell-" .. tostring(shell_counter),
+        title = (type(input) == "table" and input.title) or "shell",
+        kind = "shell",
+        role = "shell",
+        status = "idle",
+        machine_id = (type(input) == "table" and input.machine_id) or "local",
+        cwd = type(input) == "table" and input.cwd or nil,
+        persistent = true,
+        labels = {
+          ["herdr.kind"] = "shell",
+          ["herdr.title"] = (type(input) == "table" and input.title) or "shell",
+        },
+      }
+      table.insert(state.sessions, session)
+      respond(cb, nil, deep(session))
+    end,
+    attach_info = function(input, cb)
+      record("sessions", "attach_info", input)
+      if maybe_error("sessions", "attach_info", cb) then
+        return
+      end
+      local session = nil
+      for _, item in ipairs(state.sessions) do
+        if item.id == input.id or item.address == input.id then
+          session = item
+          break
+        end
+      end
+      if not session then
+        respond(cb, { kind = "not_found", message = "Session not found: " .. tostring(input.id) })
+        return
+      end
+      local attach = {
+        argv = { "sh", "-c", "printf 'herdr-ready'; sleep 5" },
+        command = "sh -c \"printf 'herdr-ready'; sleep 5\"",
+        detach_key = "ctrl+\\",
+        persistent = true,
+        id = session.address or session.id,
+      }
+      respond(cb, nil, { session = deep(session), attach = attach })
+    end,
+    close = function(input, cb)
+      record("sessions", "close", input)
+      if maybe_error("sessions", "close", cb) then
+        return
+      end
+      respond(cb, nil, {
+        id = input and input.id or nil,
+        closed = true,
+        detached = true,
+        killed = false,
+        persistent = true,
+      })
+    end,
+    detach = function(input, cb)
+      record("sessions", "detach", input)
+      if maybe_error("sessions", "detach", cb) then
+        return
+      end
+      respond(cb, nil, {
+        id = input and input.id or nil,
+        detached = true,
+        killed = false,
+        persistent = true,
+      })
+    end,
+  }
+
+  return services, state, calls
+end
+
+function M.calls_for(calls, service, method)
+  local out = {}
+  for _, call in ipairs(calls) do
+    if call.service == service and call.method == method then
+      table.insert(out, call)
+    end
+  end
+  return out
+end
+
+function M.count_calls(calls, service, method)
+  return #M.calls_for(calls, service, method)
+end
+
+return M
