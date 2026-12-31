@@ -1,21 +1,30 @@
 -- LazyVim / lazy.nvim plugin spec for herdrctl.nvim.
 --
--- Save this file as ~/.config/nvim/lua/plugins/herdrctl.lua (or merge the
--- table into an existing spec file). Replace the checkout path below with
--- your herdrctl.nvim checkout; for a remote plugin use "owner/repo" instead
--- of dir.
+-- GitHub repository: farhanrbnn/herdctl.nvim
+-- Lua module:        require("herdrctl")
 --
--- Existing LazyVim and OpenCode mappings are untouched: herdrctl only creates
--- buffer-local mappings inside its own workspace buffers and never calls hc
--- during ordinary `nvim` startup.
-local herdrctl_dir = vim.fn.expand("~/path/to/herdr-neovim")
-
+-- Save this file as ~/.config/nvim/lua/plugins/herdrctl.lua (or merge the
+-- table into an existing spec file).
+--
+-- With this remote spec lazy.nvim installs the plugin under:
+--   stdpath("data") .. "/lazy/herdctl.nvim"
+-- typically ~/.local/share/nvim/lazy/herdctl.nvim. The launcher is then:
+--   ~/.local/share/nvim/lazy/herdctl.nvim/bin/hnvim
+--
+-- For a local checkout, replace the GitHub string with:
+--   dir = vim.fn.expand("~/src/herdctl.nvim"),
+--   name = "herdctl.nvim",
+-- and use the launcher at <checkout>/bin/hnvim.
+--
+-- Setup only registers commands and the opt-in HERDR_NVIM hook. Ordinary
+-- `nvim` startup makes no Herdr/hc calls and does not change existing
+-- LazyVim or OpenCode mappings; all workspace mappings are buffer-local.
 return {
   {
-    dir = herdrctl_dir,
-    name = "herdrctl",
-    lazy = false, -- setup registers :Herdr/:HerdrClose and checks HERDR_NVIM
+    "farhanrbnn/herdctl.nvim",
+    lazy = false, -- setup must run so :Herdr/:HerdrClose and HERDR_NVIM work
     opts = {
+      -- auto_open = nil,              -- nil follows HERDR_NVIM=1
       -- explorer_width = 40,
       -- notify_errors = true,
       -- auto_insert_terminal = true,
