@@ -30,8 +30,9 @@ rather than blocking Neovim.
 ### LazyVim / lazy.nvim spec
 
 Copy [examples/lazyvim.lua](../examples/lazyvim.lua) to
-`~/.config/nvim/lua/plugins/herdrctl.lua` (or merge the table into an existing
-spec file):
+`~/.config/nvim/lua/plugins/herdrctl.lua` (LazyVim's plugin spec location) or
+merge the table into an existing spec file, then run `:Lazy sync` in Neovim
+(or restart Neovim) to install it:
 
 ```lua
 return {
@@ -50,7 +51,11 @@ return {
 }
 ```
 
-For a local checkout, replace the GitHub string with `dir`:
+With the default Lazy root, lazy.nvim installs this under
+`~/.local/share/nvim/lazy/herdctl.nvim` (`stdpath("data")/lazy/herdctl.nvim`).
+
+For a local checkout, replace the GitHub string with `dir` and `name`, then
+restart Neovim (or run `:Lazy sync`) to load it:
 
 ```lua
 return {
@@ -77,16 +82,24 @@ not found in a manual checkout, run `:helptags <plugin-dir>/doc`.
 ### Launcher (`hnvim`) paths
 
 `bin/hnvim` is a small POSIX shell script that sets `HERDR_NVIM=1` and execs
-Neovim with your arguments. It is executable in the repository.
+Neovim with your arguments. It is executable in the repository. First create
+`~/.local/bin` if needed:
 
-Plugin-manager install with lazy.nvim (default Lazy root is
+```sh
+mkdir -p ~/.local/bin
+```
+
+Then choose **exactly one** launcher source path — plugin-manager install or
+local checkout; the two `ln -s` commands are mutually exclusive:
+
+**Plugin-manager install** with lazy.nvim (default Lazy root is
 `stdpath("data") .. "/lazy"`, usually `~/.local/share/nvim/lazy`):
 
 ```sh
 ln -s ~/.local/share/nvim/lazy/herdctl.nvim/bin/hnvim ~/.local/bin/hnvim
 ```
 
-Local checkout (use your actual checkout directory):
+**Local checkout** (use your actual checkout directory):
 
 ```sh
 ln -s ~/src/herdctl.nvim/bin/hnvim ~/.local/bin/hnvim
@@ -105,7 +118,7 @@ HNVIM_NVIM=/opt/homebrew/bin/nvim hnvim .
 | Invocation | Behavior |
 | --- | --- |
 | `nvim .` | Ordinary editor. No Herdr or `hc` calls during startup/editing; mappings and editor state untouched. Commands `:Herdr`/`:HerdrClose` exist as explicit opt-ins. |
-| `hnvim .` | Sets `HERDR_NVIM=1`; the plugin auto-opens the workspace after startup for the requested project path. A file argument resolves to its parent directory; relative paths resolve from Neovim's cwd; existing paths are canonicalized. No argument uses cwd. |
+| `hnvim .` | Sets `HERDR_NVIM=1`; the plugin auto-opens the workspace after startup for the requested project path. A file argument resolves to its parent directory; relative paths resolve from Neovim's cwd; existing requested paths are resolved to real paths for matching. No argument uses cwd. |
 | `HERDR_NVIM=1 nvim ...` | Same opt-in behavior without the wrapper script, using `vim.fn.argv()`. |
 | `:Herdr [path]` | Open or focus the singleton workspace tabpage for `path` (default cwd). Reuses an existing workspace tabpage. |
 | `:HerdrClose` | Close the workspace and restore the editor tabpage, window layout, buffers, and cursors. Detaches open terminal attachments; never kills persistent Herdr sessions. |
@@ -297,17 +310,20 @@ Press `a` (or `:Herdr <path>` from an unregistered directory, then `a`). The
 dialog prefills Name (basename), Path (requested path or cwd), and selected
 Machine.
 
-- **Local projects:** relative paths and `~` are accepted and normalized to
-  absolute paths; the directory must exist and be a directory. Paths are
-  canonicalized (`fs_realpath`), so symlinked duplicates are rejected.
+- **Local projects:** relative paths and `~` are accepted, resolved to a
+  normalized absolute POSIX path, and the directory must exist. The stored
+  `path` preserves symlink components; realpath (`fs_realpath`) is used for
+  duplicate detection (and UI matching), not for storage.
 - **SSH projects:** remote paths must be absolute POSIX paths starting with
   `/`; `.` and `..` segments are normalized. The backend validates the path
   over a POSIX `sh` on the remote machine using
   `hc exec --on <machine_id> --json -- sh -c ...` and reports `needs_login`
-  with the interactive login command if authentication is required.
+  with the interactive login command if authentication is required. The
+  stored remote `path` is the normalized absolute POSIX path.
 - **Duplicates:** project names are unique case-insensitively across the
-  registry; a path duplicate is rejected on the same machine (canonical local
-  path or normalized remote path). Errors are `duplicate_name`,
+  registry. A path duplicate is rejected on the same machine: local paths are
+  compared by realpath (so a symlinked duplicate is rejected), and remote
+  paths are compared by normalized absolute path. Errors are `duplicate_name`,
   `duplicate_path`, `invalid_path`, or `invalid_input`.
 
 Project records are stored locally with `id`, `name`, `path`, `machine_id`,
@@ -318,10 +334,25 @@ what worker labels must use (see [Worker discovery and label limitations](#worke
 
 Select a project row in the explorer with `<CR>`; the status line shows
 `Project: <name>` and its workers load. `hnvim <path>` and `:Herdr <path>`
-match a registered project by canonical path or ancestor path (longest match
-wins); if none matches, the path is marked `unregistered` and the registration
-dialog is prefilled. Matching is local-path based; select the machine first
-for remote projects.
+score registered projects against the requested path (UI normalization uses
+realpath for both requested and stored project paths when they exist):
+
+- each project's score is exact match = 2, ancestor/prefix match = 1, plus +2
+  if the project belongs to the currently selected machine;
+- the highest score wins; equal scores keep the **first** project in registry
+  order (there is no longest/deepest ancestor guarantee). On the same machine
+  exact beats ancestor; the selected-machine bonus also applies before the
+  comparison;
+- for example, if both `/work/app` and `/work/app/packages/api` are registered
+  on the selected machine and you open `/work/app/packages/api/web`, both are
+  ancestor matches with the same score (1 + 2 = 3) and the first registry
+  entry wins. Opening `/work/app/packages/api` gives that project an exact
+  match (2 + 2 = 4) over `/work/app` (1 + 2 = 3). When nested projects are
+  ambiguous, select the intended project row explicitly in the explorer.
+
+If no project scores above zero, the path is marked `unregistered` and the
+registration dialog is prefilled with it. Matching is local-path based; select
+the machine first for remote projects.
 
 ## Agents, manager setup, and reconnect
 
@@ -400,12 +431,16 @@ Neovim restarts. Errors (`agent_not_installed`, `no_agent_installed`,
 `unknown_agent`, `needs_login`, `not_found`, `hc_failed`, etc.) stay in the
 dialog and explorer footer.
 
-Label requirement: manager/worker discovery requires `herdr.project=<plugin
-registry project id>` and the exact `herdr.role=manager` or `herdr.role=worker`.
-Other project IDs, unlabeled managers, and other role values (such as
-`backend`, `frontend`, or `qa`) are not adopted as manager/worker entries.
-Finished terminals are ignored. Background status polling is not
-implemented: press `r` to refresh manager/worker state.
+Label requirement: manager/worker discovery queries `hc ls --json --label
+herdr.project=<plugin registry project id>` plus exact `herdr.role=manager` or
+`herdr.role=worker`. For each returned row, if label metadata is present and
+nonempty, the backend verifies both labels and rejects rows with another
+project ID or role (such as `backend`, `frontend`, or `qa`). Compact rows with
+absent/empty labels returned by that filtered query are trusted on the
+strength of the `hc ls --label` filter; this does not mean arbitrary unlabeled
+terminals are adopted. Finished terminals are ignored. Label every manager and
+worker for reliability. Background status polling is not implemented: press
+`r` to refresh manager/worker state.
 
 ## Worker discovery and label limitations
 
@@ -414,10 +449,15 @@ worker launcher). Launch workers from your manager or with `hc run` using
 labels that match the project record:
 
 - Required labels: `herdr.project=<project-id>` and exactly
-  `herdr.role=worker`. Other project IDs, unlabeled terminals, and roles such
-  as `backend`, `frontend`, or `qa` are not adopted as workers.
-- Optional labels used for display: `herdr.agent=<agent-id>`,
-  `herdr.model=<model>`, `herdr.kind=<kind>`.
+  `herdr.role=worker`. When returned label metadata is present and nonempty,
+  both are verified; rows with another project ID or role (such as `backend`,
+  `frontend`, or `qa`) are rejected. Compact rows with absent/empty labels
+  returned by the filtered `hc ls` query are trusted, which does not promise
+  adoption of arbitrary unlabeled terminals.
+- Optional display labels: `herdr.agent=<agent-id>`,
+  `herdr.model=<model>`. Worker kind comes from the agent kind/agent
+  (`herdr.agent`) or falls back to `worker`; `herdr.kind` is not used for
+  worker display kind.
 - The terminal must be live (state not `finished`); finished terminals are
   excluded.
 - `<project-id>` is the generated `project-...` id stored in `projects.json`,
@@ -446,11 +486,14 @@ How discovery works:
   `{ workers = {...}, manager = <optional manager> }`; the frontend merges
   manager/worker rows into the Agents section and also reads manager sessions
   from `sessions.list`.
-- Label requirement: discovery requires `herdr.project=<plugin registry
-  project id>` and the exact `herdr.role=manager` or `herdr.role=worker`.
-  Other project IDs, unlabeled managers, and other role values (such as
-  `backend`, `frontend`, or `qa`) are not adopted. Labels must be present on
-  every manager, worker, and shell you expect to manage.
+- Label handling: the query requests exact `herdr.project=<plugin registry
+  project id>` and `herdr.role=manager` or `worker`. When a returned row has
+  nonempty label metadata, the backend verifies both; mismatched project IDs
+  or roles (such as `backend`, `frontend`, or `qa`) are skipped. Rows returned
+  as compact data with absent/empty labels by that filtered query are trusted
+  rather than re-verified, so label every manager, worker, and shell you
+  expect to manage. This trust applies only to filtered results, not to
+  arbitrary unlabeled terminals.
 - Discovery uses the backend's local `hc ls --json` invocation with label
   filters (no per-machine `--machine` flag on `ls`); session entries with a
   machine-prefixed address such as `prod/t7` normalize to `machine_id = prod`
@@ -549,10 +592,10 @@ do not need it. All behavior remains async via `(err, result)` callbacks.
 There are no top-level `setup()` keys named `hc_path`, `candidates`, or
 `data_dir`: backend overrides use `HERDRCTL_HC_PATH`,
 `HERDRCTL_DATA_DIR`, or the service modules' `configure()` (see
-[Backend service reference](#backend-service-reference)). `:checkhealth
-herdrctl` checks for `hc` on `PATH`; it does not inspect `HERDRCTL_HC_PATH`,
-so a custom backend path may work while the health check reports `hc` missing
-from PATH (or vice versa).
+[Backend service reference](#backend-service-reference)). `:checkhealth herdrctl`
+checks for `hc` on `PATH`; it does not inspect `HERDRCTL_HC_PATH`, so a custom
+backend path may work while the health check reports `hc` missing from PATH
+(or vice versa).
 
 ## Persistence and storage
 
@@ -562,7 +605,10 @@ fsync, rename, mode `0600`):
 
 - `projects.json`: `{ version = 1, projects = { { id, name, path,
   machine_id, created_at }, ... } }`. Project records survive Neovim restarts;
-  duplicates are checked on every add.
+  duplicates are checked on every add. Local project `path` values are stored
+  as normalized absolute paths preserving symlinks; realpath is used for
+  duplicate detection and UI matching, not to rewrite storage. Remote paths
+  are stored as normalized absolute POSIX paths.
 - `machines.json`: `{ version = 1, local = { label = "..." } }`. Only the
   local machine label is stored locally; SSH profiles are owned by Herdr Core
   (`hc machine`).
@@ -611,8 +657,8 @@ Common issues:
 | No agents listed / `No installed agents` / `no_agent_installed` | Install a supported coding agent executable on the selected machine or configure candidates with `require("herdrctl.services.agents").configure({ candidates = ... })`. Detection checks executable presence only—not login, authentication, or model readiness. Check PATH in the environment Neovim/hc uses (remote detection runs over `hc exec --on`). |
 | `agent_not_installed`, `unknown_agent` | Pick an agent shown in the dialog (only installed candidates are listed) or add it to the configured candidates; reset/refresh after changing configuration. |
 | SSH project/manager/shell failures | Ensure the machine is listed and connected; run `hc machine login <label>` after a `needs_login` error; check `hc` version supports `--on` and JSON output. Errors show `kind`, `message`, and hint/run details in the explorer footer and dialog. |
-| Manager not found / duplicate manager concern | Ensure the manager terminal is live and carries `herdr.project=<plugin registry project-id>` and exact `herdr.role=manager` (plus kind/agent labels). `projects.launch_manager` reconnects to a matching live manager; finished terminals and other project IDs/roles/unlabeled managers are not adopted. Relaunch/refresh with `r`. |
-| Worker missing from Agents | Confirm the worker is live (not finished) and labelled `herdr.project=<project-id>` and exact `herdr.role=worker`; project id is the generated id in `projects.json`, not the name. Other project IDs, unlabeled terminals, and roles such as `backend`/`frontend`/`qa` are not adopted. Worker discovery only sees what `hc ls --json` returns; press `r` or reselect the project. The plugin does not spawn workers itself. |
+| Manager not found / duplicate manager concern | Ensure the manager terminal is live and labelled `herdr.project=<plugin registry project-id>` plus exact `herdr.role=manager` (and optional kind/agent labels). Discovery queries those exact labels: when returned label metadata is present/nonempty, both are verified and other project IDs/roles are skipped; compact rows with absent/empty labels from that filtered query are trusted. Finished terminals are ignored. `projects.launch_manager` reconnects to a matching live manager; relaunch/refresh with `r`. Live sessions for the selected machine can always be attached directly from **Sessions**. |
+| Worker missing from Agents | Confirm the worker is live (not finished) and labelled `herdr.project=<project-id>` plus exact `herdr.role=worker`; project id is the generated id in `projects.json`, not the name. When returned label metadata is nonempty the backend verifies both and rejects other project IDs or roles (such as `backend`/`frontend`/`qa`); compact rows with absent/empty labels from the filtered query are trusted. Worker display kind comes from `herdr.agent`/agent kind or falls back to `worker` (not `herdr.kind`). Discovery only sees what `hc ls --json` returns; press `r` or reselect the project. The plugin does not spawn workers itself. |
 | Status looks stale | The workspace does not poll; press `r` (refresh) or reselect machine/project. Terminal exit updates its tab status automatically. SSH login completions require retry/refresh. |
 | Terminal tab shows `[exited]` / attachment lost | The local `hc attach` client or command ended. Close with `x` and create a new shell (`t`), or reattach the persistent session from **Sessions**; the Herdr session itself is not killed by the plugin. |
 | Malformed JSON / `invalid_output`, `hc_failed`, `timeout` | Check `hc --help`/version and run the failing `hc` command manually; ensure the installed `hc` supports the flags/json used by backend services. Retry with `r`; errors never crash the workspace. |
@@ -644,9 +690,9 @@ Contract:
 | `machines.status` | `{ id? }` | `machine_status` record; missing id/local checks local, SSH name/id looks up `hc machine ls`. |
 | `agents.detect` | `{ machine_id?, path?, candidates? }` | `{ agents = { { id, kind, name, command, path, installed = true, machine_id, models? }, ... } }` (installed only). |
 | `projects.list` | `{ machine_id? }` | `{ projects = { { id, name, path, machine_id, created_at }, ... } }`, optionally filtered by machine. |
-| `projects.add` | `{ name, path, machine_id }` | `project` record; validates/normalizes path, rejects duplicate name/path, persists atomically. |
-| `projects.launch_manager` | `{ project_id, agent_kind?, model? }` | `{ manager = session, launched = boolean, reconnected = boolean }`; reconnects if live manager exists. |
-| `projects.workers` | `{ project_id }` | `{ workers = { session, ... }, manager? = session }`; live labelled workers plus live manager. |
+| `projects.add` | `{ name, path, machine_id }` | `project` record; validates/normalizes path (stored local path is normalized absolute preserving symlinks; realpath is used for duplicate detection, not storage), rejects duplicate name/path, persists atomically. |
+| `projects.launch_manager` | `{ project_id, agent_kind?, model? }` | `{ manager = session, launched = boolean, reconnected = boolean }`; reconnects if a live manager matches the exact project/role label query. |
+| `projects.workers` | `{ project_id }` | `{ workers = { session, ... }, manager? = session }`; live workers from `hc ls --json --label herdr.project=<id> --label herdr.role=worker` plus optional live manager. Present/nonempty returned labels must match exactly; compact rows with absent/empty labels from the filtered query are trusted. Worker display kind is agent kind/agent or `worker`, not `herdr.kind`. |
 | `sessions.list` | `{ machine_id? }` | `{ sessions = { session, ... } }`; live (non-finished) terminals normalized, optionally filtered by `machine_id` (parsed from address prefix when needed). Directly attachable from the explorer Sessions section for the selected machine. |
 | `sessions.create` | `{ machine_id?, cwd?, title? }` | `session` record for a new persistent shell terminal (labels `herdr.kind=shell`, `herdr.title=<title>`; uses `--on` for non-local). |
 | `sessions.attach_info` | `{ id }` | `{ session = session, attach = { argv, command, detach_key = "ctrl+\\", persistent = true, id } }` from `hc get`. |
@@ -658,7 +704,11 @@ Session records normalize `id`/`address`, `machine_id`, `name`, `title`,
 `status_detail`, `turn`, `where`, `parent`, `project_id`, `persistent`, and
 `labels`. Labels used by manager/worker discovery: `herdr.project=<project-id>`,
 `herdr.role=manager|worker|shell`, `herdr.kind=manager|shell`, `herdr.agent`,
-`herdr.model`, `herdr.title` (shells).
+`herdr.model`, `herdr.title` (shells). Discovery queries exact project/role
+labels; when returned label metadata is present/nonempty, project and role are
+verified (other project IDs/roles skipped); compact rows with absent/empty
+labels from those filtered queries are trusted. `herdr.kind` is not used for
+worker display kind (`agent_kind`/`agent` or `worker` is used).
 
 Service modules expose `configure(input)` for advanced/test configuration
 (`hc_path`, `data_dir`, `machines_path`, `projects_path`, `timeout_ms`, `env`,
@@ -708,7 +758,8 @@ Implemented in the merged MVP (phases 1–3 Must priorities):
 - Local and SSH machine listing/registration (including interactive-login
   error guidance), configurable agent detection.
 - Local/SSH project registration with path validation, duplicate prevention,
-  canonical storage, and restart persistence.
+  normalized absolute path storage (local symlinks preserved; realpath used
+  for duplicate detection/UI matching), and restart persistence.
 - Manager launch/reconnect without duplicates; worker discovery by labels;
   persistent shell tabs; attach/detach lifecycle that never kills sessions.
 - Health check, Vim help, examples, and backend/frontend test suites.

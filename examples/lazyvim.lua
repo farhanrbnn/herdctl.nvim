@@ -4,7 +4,8 @@
 -- Lua module:        require("herdrctl")
 --
 -- Save this file as ~/.config/nvim/lua/plugins/herdrctl.lua (or merge the
--- table into an existing spec file).
+-- table into an existing spec file), then run :Lazy sync or restart Neovim
+-- to install/load it.
 --
 -- With this remote spec lazy.nvim installs the plugin under:
 --   stdpath("data") .. "/lazy/herdctl.nvim"

@@ -28,7 +28,9 @@ future work; see [Not in this MVP](#not-in-this-mvp).
 
 ## Install with LazyVim
 
-Add a spec like [examples/lazyvim.lua](examples/lazyvim.lua):
+1. Save this spec as `~/.config/nvim/lua/plugins/herdrctl.lua` (the LazyVim
+   plugin spec location) or merge the table into an existing spec file. It is
+   the same spec as [examples/lazyvim.lua](examples/lazyvim.lua):
 
 ```lua
 return {
@@ -47,12 +49,17 @@ return {
 }
 ```
 
+2. Install it by running `:Lazy sync` in Neovim (or restart Neovim, which
+   loads the new spec). With the default lazy root, the plugin is installed at
+   `~/.local/share/nvim/lazy/herdctl.nvim`.
+
 `setup()` only merges options, registers `:Herdr` and `:HerdrClose`, and
 installs the opt-in hook. It makes no Herdr calls, starts no processes, and
 creates no global mappings. Existing LazyVim and OpenCode mappings stay
 untouched; workspace mappings are buffer-local.
 
-For a local checkout, use `dir` instead of the GitHub string:
+For a local checkout, use `dir` and `name` instead of the GitHub string, then
+restart Neovim (or run `:Lazy sync`) to load it:
 
 ```lua
 {
@@ -68,16 +75,25 @@ For a local checkout, use `dir` instead of the GitHub string:
 
 ### Launcher paths (`hnvim`)
 
-`bin/hnvim` sets `HERDR_NVIM=1` and execs Neovim with your arguments. Link it
-from the checkout that you actually installed:
+`bin/hnvim` sets `HERDR_NVIM=1` and execs Neovim with your arguments. First
+create the bin directory if needed, then link the launcher using **exactly one**
+of the two options below (plugin-manager install or local checkout; they are
+mutually exclusive):
 
 ```sh
-# LazyVim / lazy.nvim plugin-manager install:
-#   stdpath("data") .. "/lazy/herdctl.nvim"
-#   typically ~/.local/share/nvim/lazy/herdctl.nvim
-ln -s ~/.local/share/nvim/lazy/herdctl.nvim/bin/hnvim ~/.local/bin/hnvim
+mkdir -p ~/.local/bin
+```
 
-# Local checkout (example path):
+**Plugin-manager install (lazy.nvim default root, typically
+`~/.local/share/nvim/lazy/herdctl.nvim`):**
+
+```sh
+ln -s ~/.local/share/nvim/lazy/herdctl.nvim/bin/hnvim ~/.local/bin/hnvim
+```
+
+**Local checkout (example path; use your actual checkout directory):**
+
+```sh
 ln -s ~/src/herdctl.nvim/bin/hnvim ~/.local/bin/hnvim
 ```
 
@@ -145,11 +161,23 @@ All workspace mappings are buffer-local and configurable through `opts.keys`.
 ### Merged MVP notes and limits
 
 - **Workers are discovered, not spawned.** There is no built-in worker
-  launcher. Detected managers/workers require `herdr.project=<plugin registry
-  project id>` with exact `herdr.role=manager` or `herdr.role=worker`; other
-  project IDs, unlabeled managers, and other roles (such as backend, frontend,
-  or qa) are not adopted. Finished terminals are ignored. Live sessions for
-  the selected machine can be attached directly from the **Sessions** section.
+  launcher. Manager/worker discovery queries `hc ls --json --label
+  herdr.project=<plugin registry project id>` plus exact `herdr.role=manager`
+  or `herdr.role=worker`. When a returned row carries nonempty label metadata,
+  the backend verifies both labels; compact rows with absent/empty labels
+  returned by that filtered query are trusted. This does not adopt arbitrary
+  unlabeled terminals; labelled rows with other project IDs or roles (such as
+  backend, frontend, or qa) are rejected. Finished terminals are ignored.
+  Live sessions for the selected machine can still be attached directly from
+  the **Sessions** section.
+- **Project paths and matching:** local project paths are stored as normalized
+  absolute paths preserving symlinks; realpath is used for duplicate detection
+  and UI matching, not for storage. Requested-path scoring is exact = 2,
+  ancestor/prefix = 1, plus +2 when the project belongs to the currently
+  selected machine; highest score wins and equal scores keep the first
+  registry entry (no longest-prefix guarantee). For nested projects such as
+  `/work/app` and `/work/app/packages/api`, select the intended project
+  explicitly in the explorer if the match is ambiguous.
 - **SSH is owned by hc.** Local Add machine relabels the local machine; SSH
   profiles and terminals belong to Herdr Core (`hc`). SSH add does not pass
   `--install`. For interactive SSH login, run the `Run:`/`Hint:` command in an
@@ -158,8 +186,9 @@ All workspace mappings are buffer-local and configurable through `opts.keys`.
   `gemini`, `agy`, `aider` by default), not login, model availability, or
   runtime readiness. Candidate overrides use the backend service module's
   `configure()`, not top-level `setup()` keys.
-- **Persistence:** `projects.json` and `machines.json` live under
-  `stdpath("data")/herdrctl` or `HERDRCTL_DATA_DIR`; corrupt JSON is preserved
+- **Persistence:** `projects.json` (stored paths preserve symlinks) and
+  `machines.json` live under `stdpath("data")/herdrctl` or
+  `HERDRCTL_DATA_DIR`; corrupt JSON is preserved
   and reported as `storage_corrupt`. `setup()` has no `hc_path`, `candidates`,
   or `data_dir` keys and `:checkhealth herdrctl` checks `hc` on `PATH` only.
 - **No polling:** refresh with `r`; terminal exit updates the tab status.
