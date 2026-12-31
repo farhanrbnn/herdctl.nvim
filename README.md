@@ -22,10 +22,10 @@ The repository slug uses `herdctl.nvim`; the Lua module and commands use
 
 The MVP is already merged in this repository: a project-focused sidebar,
 Actions menu, local and SSH machine registration, agent detection, project
-registry, manager launch/reconnect, worker discovery by labels, persistent
-shell tabs, transient messages with full Status details, health checks, and
-documentation. Dashboard, Inbox, and GitHub PR views are future work; see
-[Not in this MVP](#not-in-this-mvp).
+registry, manager launch/reconnect, worker discovery by labels and roles,
+explicit worker-workflow copy, persistent shell/worker tabs, transient messages
+with full Status details, health checks, and documentation. Dashboard, Inbox,
+and GitHub PR views are future work; see [Not in this MVP](#not-in-this-mvp).
 
 ## Install with LazyVim
 
@@ -145,7 +145,12 @@ services (the check is read-only, does not run `hc`, and checks `PATH` only;
    press `<C-\><C-n>` (Neovim's terminal escape), then `<C-h>`. Press `t` to
    create another persistent shell tab. In terminal normal mode press `p` for
    the Actions menu (switch project/machine, attach a session, open a shell,
-   status details, help); terminal input keys are untouched.
+   copy worker workflow, status details, help); terminal input keys are
+   untouched. For an existing manager, Actions → **Copy worker workflow**
+   copies project-specific delegation instructions for manual paste (system
+   clipboard, or unnamed Vim register with a warning and paste guidance when
+   the clipboard is unavailable); it never reads clipboard contents or
+   auto-sends into the manager.
 
 5. Close the workspace with `q` in the sidebar or `:HerdrClose`. You return
    to the editor tab, layout, and cursor state you had before. Closing tabs,
@@ -240,6 +245,28 @@ All workspace mappings are buffer-local and configurable through `opts.keys`.
   errors. `<C-\><C-n>` is Neovim's terminal-normal escape, not hc detach;
   closing a tab/workspace only detaches the local client and never kills
   persistent sessions.
+- **Worker terminals and delegation workflow:** new manager launches receive
+  project-specific worker instructions from the backend; existing managers use
+  Actions (`p`) → **Copy worker workflow**
+  (`projects.worker_workflow({project_id})`) for explicit manual paste, with
+  errors in the transient message/Status details and the item disabled without
+  a selected project. Copy checks provider availability and the actual
+  `setreg` result, preserves the unnamed register on clipboard success, and
+  never reads clipboard contents. If the clipboard is unavailable or fails,
+  the workflow goes to the unnamed Vim register with a warning and terminal
+  paste guidance (`<C-\><C-n>""pi` in the manager terminal); if that fails too
+  it reports `clipboard_failed`. The sidebar stays project-scoped and shows
+  each manager/worker row as
+  `status · role · agent [· model]` when available: role uses `worker_role` from
+  `herdr.worker-role` (`backend`, `frontend`, `qa`, …) while discovery keeps
+  `role = worker`; missing metadata is omitted cleanly. `r` refreshes roles and
+  statuses. Enter attaches a worker by its distinct terminal **address**;
+  different workers open distinct tabs, reopening focuses the existing tab, and
+  closing only detaches. Agent workflow instructions cannot force a third-party
+  agent to comply; verify real terminal identities through Herdr/`hc` and look
+  for missing rows/labels when a worker is absent. There is no automatic
+  migration of background jobs, service start, repository policy edit,
+  deployment, or merge.
 
 The detailed guide covers dialog fields, SSH login handling, worker labels and
 limitations, configuration, persistence, health, troubleshooting, and the

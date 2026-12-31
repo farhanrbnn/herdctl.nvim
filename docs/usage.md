@@ -195,17 +195,27 @@ transient/action overlays:
 
 ### Sidebar rows and empty states
 
-Agent rows show agent name on the first line and `status · kind [· model]` on
-the second line. Statuses normalize backend lifecycle values: `done` →
-`complete`, `blocked` → `needs approval`, `working`, `idle`, `exited`, etc.
-The row whose session is the active terminal is focused:
+Agent rows show agent name on the first line and `status · role · agent [·
+model]` on the second line when those fields are available. Statuses normalize
+backend lifecycle values: `done` → `complete`, `blocked` → `needs approval`,
+`working`, `idle`, `exited`, etc. `role` is the worker's `worker_role` from
+`herdr.worker-role` (for example `backend`, `frontend`, or `qa`) when present,
+otherwise the manager/worker role; `agent` is the agent kind (for example
+`codex`); `model` appears when reported. Missing role/agent/model metadata is
+omitted cleanly (for example a sparse worker can show `unknown · worker`)
+rather than inventing values or duplicating role/agent. The row whose session
+is the active terminal is focused:
 
 - Focus marker `▸` uses `Special`, name uses `Title`, and the whole first line
   uses the `Visual` line highlight.
 - Status uses native `DiagnosticInfo` (working), `DiagnosticOk` (complete),
-  `DiagnosticWarn` (needs approval), or `DiagnosticError` (exited); kind and
-  model use `Comment` (`Identifier` on unfocused names).
-- Both lines of an agent row activate the same agent session.
+  `DiagnosticWarn` (needs approval), or `DiagnosticError` (exited); role,
+  agent, and model use `Comment` (`Identifier` on unfocused names).
+- Both lines of an agent row activate the same worker/manager session by its
+  terminal address; opening different workers creates distinct tabs, reopening
+  an already attached worker focuses its existing tab, and closing a tab only
+  detaches the local attachment. `r` refreshes roles, agent, model, status,
+  and workers from the backend without adding setup actions to the sidebar.
 
 Empty states are short and specific:
 
@@ -250,11 +260,11 @@ demo                                    │[1] wor~ [2] old~ [3] dem~* [+] Actio
 Local                                   │
                                         │
 ▸ demo manager                          │
-  working · codex · gpt-5               │
+  working · manager · codex · gpt-5     │
   worker-1                              │
-  working · codex · gpt-5               │
+  working · backend · codex · gpt-5     │
   worker-2                              │
-  needs approval · opencode · deepseek  │
+  needs approval · frontend · opencode ~│
                                         │
                                         │      Opened terminal tab: demo manager
 ```
@@ -265,11 +275,11 @@ demo                                    │[1] worker-1  [2] old shell  [3] demo
 Local                                   │
                                         │
 ▸ demo manager                          │
-  working · codex · gpt-5               │
+  working · manager · codex · gpt-5     │
   worker-1                              │
-  working · codex · gpt-5               │
+  working · backend · codex · gpt-5     │
   worker-2                              │
-  needs approval · opencode · deepseek  │
+  needs approval · frontend · opencode ~│
                                         │
                                         │                                              Opened terminal tab: demo manager
 ```
@@ -287,6 +297,7 @@ Actions menu at either width (floating rounded window, title
   Open shell            t
   Status details
   Help                  ?
+  Copy worker workflow
 ```
 
 ### Actions menu
@@ -314,6 +325,19 @@ Root entries:
 - **Open shell** — creates and attaches a persistent shell tab.
 - **Status details** — opens the read-only Close-only details dialog.
 - **Help** — opens the key reference.
+- **Copy worker workflow** — requires a selected project (disabled otherwise).
+  Calls `projects.worker_workflow({ project_id })` and copies the returned
+  workflow text after checking clipboard provider availability and the actual
+  `setreg` return code. A working clipboard (`+`, then `*`) shows a success
+  toast and preserves the unnamed Vim register. If the provider is missing or
+  clipboard writes fail (nonzero return or error), it falls back to the
+  unnamed Vim register and warns with terminal paste guidance
+  (`<C-\><C-n>""pi` in the manager terminal); if every write fails it reports
+  `clipboard_failed`. Clipboard contents are never read. It never opens a
+  terminal, launches/messages a manager, or pastes automatically: paste it
+  manually into an existing manager terminal. Backend errors (including a
+  missing service) appear transiently and in Actions → **Status details**;
+  focus returns to the originating window.
 
 ### Sidebar keys (buffer-local)
 
@@ -329,7 +353,7 @@ Root entries:
 | `x` | Close the active terminal tab attachment |
 | `<Tab>` / `<S-Tab>` | Switch active terminal tab |
 | `<C-l>` | Focus the terminal area; with an active tab, enters terminal mode when `auto_insert_terminal = true` |
-| `r` | Refresh machines, projects, sessions, and workers from the backend |
+| `r` | Refresh machines, projects, sessions, workers (including `worker_role`, agent, model, and status), and context from the backend |
 | `?` | Open the key help dialog |
 | `q` | Close the workspace (`:HerdrClose`) |
 
@@ -731,15 +755,23 @@ labels that match the project record:
 
 - Required labels: `herdr.project=<project-id>` and exactly
   `herdr.role=worker`. When returned label metadata is present and nonempty,
-  both are verified; rows with another project ID or role (such as `backend`,
-  `frontend`, or `qa`) are rejected. Compact rows with absent/empty labels
-  returned by the filtered `hc ls` query are trusted, which does not promise
-  adoption of arbitrary unlabeled terminals.
+  both are verified; rows with another project ID or role are rejected.
+  Compact rows with absent/empty labels returned by the filtered `hc ls` query
+  are trusted, which does not promise adoption of arbitrary unlabeled
+  terminals.
+- Optional worker role label: `herdr.worker-role=backend|frontend|qa` (or
+  another workflow role). The backend keeps `role = "worker"` for discovery
+  and exposes `worker_role` separately from this label; existing worker
+  records and live sessions are never silently relabelled, interrupted, or
+  replaced.
 - Optional display labels: `herdr.agent=<agent-id>`, `herdr.model=<model>`.
-  The sidebar's second agent line is `status · kind [· model]` (for example
-  `working · codex · gpt-5`); kind comes from `agent_kind`/`agent`/`kind`
-  metadata and the backend service field `worker.kind` falls back to `worker`.
-  `herdr.kind` does not control the displayed kind.
+  The sidebar's second agent line is `status · role · agent [· model]` (for
+  example `working · backend · codex · gpt-5`, or `working · manager · codex ·
+  gpt-5` for a manager). Role uses `worker_role` when available, otherwise the
+  manager/worker role; agent uses agent kind metadata; model and status appear
+  when available. Missing metadata is omitted cleanly (a sparse worker can
+  show `unknown · worker`) rather than inventing values or duplicating role and
+  agent.
 - The terminal must be live (state not `finished`); finished terminals are
   excluded.
 - `<project-id>` is the generated `project-...` id stored in `projects.json`,
@@ -750,10 +782,11 @@ labels that match the project record:
 Example (`hc` command shape; adjust agent args and project values):
 
 ```sh
-hc run --bg --name worker-1 \
-  --cwd /path/to/project \
+hc run --bg --json --outlive-parent --name worker-backend-1 \
+  --cwd /path/to/worktree \
   --label herdr.project=project-0123456789ab \
   --label herdr.role=worker \
+  --label herdr.worker-role=backend \
   --label herdr.agent=codex \
   --label herdr.model=gpt-5-codex \
   -- codex --no-daemon
@@ -764,12 +797,15 @@ How discovery works:
 - `projects.workers({ project_id })` runs `hc ls --json --label
   herdr.project=<id> --label herdr.role=worker`, filters live entries, and
   normalizes them (`agent_kind`/`agent`/`kind`, `model`, `status`, address,
-  labels). It also queries live managers for the project and returns
-  `{ workers = {...}, manager = <optional manager> }`; the frontend uses
-  `result.manager` as the authoritative manager row when present, otherwise
-  falls back to a compact manager record from `sessions.list` for the selected
-  project/machine, and discards project-filtered records whose explicit
-  project id or label conflicts with the selected project.
+  `worker_role` from `herdr.worker-role` when available, labels). It also
+  queries live managers for the project and returns `{ workers = {...},
+  manager = <optional manager> }`; the frontend uses `result.manager` as the
+  authoritative manager row when present, otherwise falls back to a compact
+  manager record from `sessions.list` for the selected project/machine, and
+  discards project-filtered records whose explicit project id or label
+  conflicts with the selected project. Sidebar rows remain strictly limited to
+  the selected project's manager/workers; setup actions stay out of the
+  sidebar and live in Actions.
 - Label handling: the query requests exact `herdr.project=<plugin registry
   project id>` and `herdr.role=manager` or `worker`. When a returned row has
   nonempty label metadata, the backend verifies both; mismatched project IDs
@@ -791,13 +827,57 @@ How discovery works:
   marked `(attached)`; an empty list on an offline/login-required machine
   shows its state and reason (`why` or interactive help). Activating an agent
   row (either line) in the sidebar or an item in Attach session attaches via
-  `sessions.attach_info` (`hc get <id> --json` and `hc attach <address>`);
-  existing tabs are focused instead of duplicated. Unknown sessions are never
-  attributed to the selected project. Stale responses from earlier project or
-  machine switches are ignored.
-- Worker/agent statuses come from the `hc` listing at load/refresh time.
-  There is no watcher/poller; press `r` or reselect the project/machine to
-  refresh status.
+  `sessions.attach_info` (`hc get <id> --json` and `hc attach <address>`)
+  using the worker's terminal **address** (not an internal record id). Opening
+  different workers creates distinct terminal tabs; reopening an attached
+  worker focuses its existing tab without reattaching/duplicating it. Closing a
+  worker tab sends `sessions.detach` only (never `sessions.close`/kill), and
+  attachments/workers persist across project switches and workspace reopen.
+  Unknown sessions are never attributed to the selected project. Stale
+  responses from earlier project or machine switches are ignored.
+- Worker/agent statuses, roles, agents, and models come from the `hc` listing
+  at load/refresh time. There is no watcher/poller; press `r` or reselect the
+  project/machine to refresh status/roles.
+
+### Worker delegation workflow for existing managers
+
+Newly launched managers receive the project-specific delegation workflow from
+the backend automatically. Reconnected existing managers are never auto-sent
+new instructions. Instead, Actions (`p`) → **Copy worker workflow** calls
+`projects.worker_workflow({ project_id })` and copies the returned workflow
+text for explicit manual paste into an existing manager terminal. The action
+checks clipboard provider availability (`has("clipboard")`) and the actual
+`setreg` return code rather than trusting `pcall`; it never reads clipboard
+contents. On clipboard success (`+`, then `*`) it preserves the unnamed Vim
+register and shows a transient confirmation. When the clipboard provider is
+missing or clipboard writes return nonzero/fail, it falls back to the unnamed
+Vim register and shows a warning with actionable terminal paste guidance:
+press `<C-\><C-n>""pi` in the manager terminal to put that register into the
+terminal. If all writes fail, it reports `clipboard_failed`. The action never
+creates or messages terminals by itself (no auto-send), and errors remain in
+the transient message and Actions → **Status details**. It is disabled when
+no project is selected. If the backend service does not implement
+`worker_workflow`, the action reports `backend_unavailable`. Stale responses
+from before a project/machine switch or refresh are ignored.
+
+The workflow guides the manager to delegate only when the user authorizes it:
+one persistent process and dedicated safe Git worktree per role, separate
+interactive Herdr terminals (`hc run --bg --json --outlive-parent`), at most
+six active workers, idle-compatible reuse and busy queuing, preserving existing
+changes, distinct live terminal addresses, and completion reports via
+`hc send`. It forbids internal subagents, shell background jobs, nested
+delegation, polling, and automatic work on startup. These are agent
+instructions and cannot force a third-party agent to comply. Verify actual
+terminal identities through Herdr/`hc` rather than trusting reported status.
+
+A worker is missing when its row is absent after `r`/project refresh and
+`hc ls --json --label herdr.project=<project-id> --label herdr.role=worker`
+does not show a live (non-finished) terminal with the expected
+`herdr.worker-role`, agent/model labels, and distinct address. The sidebar can
+show `No agents yet` or omit a role while other workers render; do not relabel,
+interrupt, or replace a live session to fix discovery. There is no automatic
+migration of existing background jobs, and no automatic service start,
+repository policy-file edit, deployment, or merge.
 
 ## Shells, terminal tabs, and persistence
 
@@ -963,7 +1043,8 @@ Common issues:
 | `agent_not_installed`, `unknown_agent` | Pick an agent shown in the dialog (only installed candidates are listed) or add it to the configured candidates; reset/refresh after changing configuration. |
 | SSH project/manager/shell failures | Ensure the machine is listed and connected; run `hc machine login <label>` after a `needs_login` error; check `hc` version supports `--on` and JSON output. Errors show transiently near the terminal with `kind`, `message`, hint/run details and remain in Actions → **Status details** (plus any open dialog). |
 | Manager not found / duplicate manager concern | Ensure the manager terminal is live and labelled `herdr.project=<plugin registry project-id>` plus exact `herdr.role=manager` (and optional kind/agent labels). Discovery queries those exact labels: when returned label metadata is present/nonempty, both are verified and other project IDs/roles are skipped; compact rows with absent/empty labels from that filtered query are trusted. Finished terminals are ignored. `projects.workers` result `manager` is authoritative in the sidebar; compact manager sessions are a fallback. `projects.launch_manager` reconnects to a matching live manager; relaunch/refresh with `r`. Live sessions for the selected machine can always be attached directly from Actions → **Attach session**. |
-| Worker missing from Agents | Confirm the worker is live (not finished) and labelled `herdr.project=<project-id>` plus exact `herdr.role=worker`; project id is the generated id in `projects.json`, not the name. When returned label metadata is nonempty the backend verifies both and rejects other project IDs or roles (such as `backend`/`frontend`/`qa`); compact rows with absent/empty labels from the filtered query are trusted, while sidebar records with conflicting explicit project IDs are discarded. The second agent line shows `status · kind [· model]`; see [Worker discovery and label limitations](#worker-discovery-and-label-limitations). Discovery only sees what `hc ls --json` returns; press `r` or reselect the project. The plugin does not spawn workers itself. |
+| Worker missing from Agents | Confirm the worker is live (not finished) and labelled `herdr.project=<project-id>` plus exact `herdr.role=worker` (and optional `herdr.worker-role=backend|frontend|qa`); project id is the generated id in `projects.json`, not the name. When returned label metadata is nonempty the backend verifies it and rejects conflicting project IDs/roles; compact rows with absent/empty labels from the filtered query are trusted, while sidebar records with conflicting explicit project IDs are discarded. The second agent line shows `status · role · agent [· model]` when available (missing metadata is omitted); see [Worker discovery and label limitations](#worker-discovery-and-label-limitations). Missing row means Herdr/hc is not returning a live terminal with the expected labels/address after `r`; verify with `hc ls --json --label herdr.project=<id> --label herdr.role=worker`, then press `r` or reselect the project. Do not relabel or replace live sessions; the plugin does not spawn workers itself. |
+| Copy worker workflow unavailable / failed | Ensure a project is selected (the Actions entry is disabled without one) and that the backend implements `projects.worker_workflow({ project_id })`; a missing method reports `backend_unavailable`. If `has("clipboard")` is 0 or clipboard writes fail, the workflow is placed in the unnamed Vim register with a warning; paste it in the manager terminal with `<C-\><C-n>""pi`. If every write fails, the error kind is `clipboard_failed`. Errors stay transient and in Actions → **Status details**. The action only copies text for explicit manual paste into an existing manager; it never reads clipboard contents or auto-sends into reconnected sessions. |
 | Status looks stale | The workspace does not poll; press `r` (refresh) or switch project/machine. Terminal exit updates the active tab status automatically. SSH login completions require retry/refresh. |
 | Terminal tab exited / attachment lost | The local `hc attach` client or command ended; Status details shows the active tab status (`exited` / `exit N`). Close with `x` and create a new shell (`t`), or reattach the persistent session from Actions → **Attach session**; the Herdr session itself is not killed by the plugin. |
 | Malformed JSON / `invalid_output`, `hc_failed`, `timeout` | Check `hc --help`/version and run the failing `hc` command manually; ensure the installed `hc` supports the flags/json used by backend services. Retry with `r`; errors never crash the workspace and full details stay in Actions → **Status details**. |
@@ -998,7 +1079,8 @@ Contract:
 | `projects.list` | `{ machine_id? }` | `{ projects = { { id, name, path, machine_id, created_at }, ... } }`, optionally filtered by machine. |
 | `projects.add` | `{ name, path, machine_id }` | `project` record; validates/normalizes path (stored local path is normalized absolute preserving symlinks; realpath is used for duplicate detection, not storage), rejects duplicate name/path, persists atomically. |
 | `projects.launch_manager` | `{ project_id, agent_kind?, model? }` | `{ manager = session, launched = boolean, reconnected = boolean }`; reconnects if a live manager matches the exact project/role label query. |
-| `projects.workers` | `{ project_id }` | `{ workers = { session, ... }, manager? = session }`; live workers from `hc ls --json --label herdr.project=<id> --label herdr.role=worker` plus optional live manager. Present/nonempty returned labels must match exactly; compact rows with absent/empty labels from the filtered query are trusted. `manager` is authoritative for the sidebar manager row; compact manager sessions are a fallback. Worker records carry `kind` (fallback `worker`), distinct from optional agent metadata displayed on the sidebar's second line (see below). |
+| `projects.workers` | `{ project_id }` | `{ workers = { session, ... }, manager? = session }`; live workers from `hc ls --json --label herdr.project=<id> --label herdr.role=worker` plus optional live manager. Present/nonempty returned labels must match exactly; compact rows with absent/empty labels from the filtered query are trusted. `manager` is authoritative for the sidebar manager row; compact manager sessions are a fallback. Workers keep `role = "worker"` and may include `worker_role` from `herdr.worker-role`; the sidebar second line shows `status · role · agent [· model]` using available metadata (missing values omitted). |
+| `projects.worker_workflow` | `{ project_id }` | `{ text = string }` project-specific delegation instructions for manual copying/submission to existing managers (fresh manager launches receive the workflow directly from the backend). Errors use normalized `cb(err, nil)`; missing method is `backend_unavailable`. Frontend copy action never reads clipboard contents, auto-pastes, or messages sessions. |
 | `sessions.list` | `{ machine_id? }` | `{ sessions = { session, ... } }`; live (non-finished) terminals normalized, optionally filtered by `machine_id` (parsed from address prefix when needed). Actions → **Attach session** calls this fresh for the selected machine and lists all roles, including unrelated shells. |
 | `sessions.create` | `{ machine_id?, cwd?, title? }` | `session` record for a new persistent shell terminal (labels `herdr.kind=shell`, `herdr.title=<title>`; uses `--on` for non-local). |
 | `sessions.attach_info` | `{ id }` | `{ session = session, attach = { argv, command, detach_key = "ctrl+\\", persistent = true, id } }` from `hc get`. |
@@ -1006,17 +1088,19 @@ Contract:
 | `sessions.detach` | `{ id }` | `{ id, detached = true, killed = false, persistent = true }`; no `hc` CLI call, never kills. |
 
 Session records normalize `id`/`address`, `machine_id`, `name`, `title`,
-`agent`, `agent_kind`, `model`, `role`, `kind`, `cwd`, `state`, `status`,
-`status_detail`, `turn`, `where`, `parent`, `project_id`, `persistent`, and
-`labels`. Labels used by manager/worker discovery: `herdr.project=<project-id>`,
-`herdr.role=manager|worker|shell`, `herdr.kind=manager|shell`, `herdr.agent`,
-`herdr.model`, `herdr.title` (shells). Discovery queries exact project/role
-labels; when returned label metadata is present/nonempty, project and role are
-verified (other project IDs/roles skipped); compact rows with absent/empty
-labels from those filtered queries are trusted. Backend `worker.kind` falls
-back to `worker`; the sidebar's second line shows `status · kind [· model]`
-using agent kind metadata when available (for example `codex` or `opencode`),
-and `herdr.kind` does not control it.
+`agent`, `agent_kind`, `model`, `role`, `worker_role` (workers, from
+`herdr.worker-role`), `kind`, `cwd`, `state`, `status`, `status_detail`, `turn`,
+`where`, `parent`, `project_id`, `persistent`, and `labels`. Labels used by
+manager/worker discovery: `herdr.project=<project-id>`,
+`herdr.role=manager|worker|shell`, `herdr.worker-role=backend|frontend|qa`
+(workers), `herdr.kind=manager|shell`, `herdr.agent`, `herdr.model`,
+`herdr.title` (shells). Discovery queries exact project/role labels; when
+returned label metadata is present/nonempty, project and role are verified
+(other project IDs/roles skipped); compact rows with absent/empty labels from
+those filtered queries are trusted. `role` remains `worker` for worker
+discovery while `worker_role` carries the assignment role; the sidebar's second
+line shows `status · role · agent [· model]` using available metadata and omits
+missing role/agent/model cleanly.
 
 Service modules expose `configure(input)` for advanced/test configuration
 (`hc_path`, `data_dir`, `machines_path`, `projects_path`, `timeout_ms`, `env`,
@@ -1066,8 +1150,16 @@ unavailable/failure retry states, source/fallback display, normalized failure
 kinds and interactive login Run guidance, missing service, stale-result
 guards across agent/project/machine/dialog changes, selected-ID validation and
 free-text rejection, Agent default omission, exact launch payload, reconnect
-and running-worker attachment preservation, terminal tabs/detach/reopen, long
-names/resizing at 80/120/narrow widths, rendered layouts, and health.
+and running-worker attachment preservation, Actions worker-workflow explicit
+copy (keyboard focus/flow, isolated fake clipboard preserving user clipboard,
+success preserving unnamed register, nonzero returns, thrown errors, missing
+provider, total failure `clipboard_failed`, no clipboard reads, manual/no
+auto-send, disabled without project, backend errors/missing service, stale
+responses), sidebar role/agent/model/status display with
+missing metadata and `r` refresh, attachment by worker address with distinct
+tabs, reopening existing tabs, detach-only closing, project scoping/switching
+and reopen persistence, terminal tabs/detach/reopen, long names/resizing at
+80/120/narrow widths, rendered layouts, and health.
 
 ## Merged MVP features and future work
 
@@ -1082,8 +1174,10 @@ Implemented in the merged MVP (phases 1–3 Must priorities):
 - Local/SSH project registration with path validation, duplicate prevention,
   normalized absolute path storage (local symlinks preserved; realpath used
   for duplicate detection/UI matching), and restart persistence.
-- Manager launch/reconnect without duplicates; worker discovery by labels;
-  persistent shell tabs; attach/detach lifecycle that never kills sessions.
+- Manager launch/reconnect without duplicates; worker discovery by labels and
+  role metadata; Actions copy of project worker workflow for existing managers;
+  persistent shell and worker terminals with distinct attachments and
+  detach-only lifecycle that never kills sessions.
 - Health check, Vim help, examples, and backend/frontend test suites.
 
 Not in this MVP (future/out-of-scope work):

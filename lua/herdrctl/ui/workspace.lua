@@ -17,6 +17,30 @@ local function alive(ws)
   return state == ws and ws ~= nil and ws.open and api.nvim_tabpage_is_valid(ws.tabpage)
 end
 
+local function clipboard_provider_available()
+  local ok, available = pcall(vim.fn.has, "clipboard")
+  return ok and tonumber(available) == 1
+end
+
+local function set_register(register, text)
+  local ok, result = pcall(vim.fn.setreg, register, text, "c")
+  return ok and result == 0
+end
+
+local function copy_to_clipboard(text)
+  if clipboard_provider_available() then
+    for _, register in ipairs({ "+", "*" }) do
+      if set_register(register, text) then
+        return "clipboard"
+      end
+    end
+  end
+  if set_register('"', text) then
+    return "register"
+  end
+  return "failed"
+end
+
 local function next_token(ws, key)
   ws.tokens[key] = (ws.tokens[key] or 0) + 1
   return ws.tokens[key]
@@ -819,7 +843,7 @@ local function apply_project_selection(ws, project)
     ws.workers = {}
     ws.workers_manager = nil
     ws.loading.workers = false
-    invalidate_tokens(ws, "workers", "models")
+    invalidate_tokens(ws, "workers", "models", "workflow")
     if next_id == nil then
       ws.manager_hint = nil
     elseif ws.manager_hint and tostring(ws.manager_hint.project_id) ~= tostring(next_id) then
@@ -1363,7 +1387,7 @@ function M.refresh()
   ws.workers_manager = nil
   ws.loading.workers = false
   ws.manager_hint = nil
-  invalidate_tokens(ws, "workers", "models")
+  invalidate_tokens(ws, "workers", "models", "workflow")
   set_status_state(ws, "info", "Refreshing...")
   render(ws)
   load_machines(ws, {
@@ -1419,7 +1443,7 @@ function M.select_machine(machine_id)
   if ws.selected_machine_id == machine.id then
     return true
   end
-  invalidate_tokens(ws, "projects", "sessions", "workers", "agents", "models")
+  invalidate_tokens(ws, "projects", "sessions", "workers", "agents", "models", "workflow")
   ws.selected_machine_id = machine.id
   ws.selected_project_id = nil
   ws.projects = {}
@@ -1446,7 +1470,7 @@ function M.select_project(project_id)
     return false
   end
   if project_id == nil or project_id == "" then
-    invalidate_tokens(ws, "workers", "models")
+    invalidate_tokens(ws, "workers", "models", "workflow")
     ws.loading.workers = false
     apply_project_selection(ws, nil)
     ws.unregistered_path = nil
@@ -1457,7 +1481,7 @@ function M.select_project(project_id)
   if not project then
     return false
   end
-  invalidate_tokens(ws, "workers", "models")
+  invalidate_tokens(ws, "workers", "models", "workflow")
   ws.selected_project_id = project.id
   ws.unregistered_path = nil
   ws.selection_user_set = true
@@ -1879,7 +1903,7 @@ function M.open_machine_dialog()
           end
           local selected = selected_machine(ws)
           if selected then
-            invalidate_tokens(ws, "projects", "sessions", "workers", "agents")
+            invalidate_tokens(ws, "projects", "sessions", "workers", "agents", "models", "workflow")
             ws.selected_project_id = nil
             ws.projects = {}
             ws.workers = {}
@@ -1953,7 +1977,7 @@ function M.open_project_dialog(ctx)
       ws.workers = {}
       ws.workers_manager = nil
       ws.manager_hint = nil
-      invalidate_tokens(ws, "workers")
+      invalidate_tokens(ws, "workers", "models", "workflow")
       if machine_changed then
         ws.sessions = {}
         ws.agents = {}
@@ -1985,7 +2009,7 @@ function M.open_project_dialog(ctx)
           ws.unregistered_path = nil
           ws.workers = {}
           ws.workers_manager = nil
-          invalidate_tokens(ws, "workers")
+          invalidate_tokens(ws, "workers", "models", "workflow")
           rebuild_agents(ws)
           render(ws)
           load_workers(ws)
@@ -2280,6 +2304,66 @@ function M.open_manager_dialog()
     end
   end)
   return dialog
+end
+
+function M.copy_worker_workflow()
+  local ws = state
+  if not alive(ws) then
+    return false
+  end
+  local project = selected_project(ws)
+  if not project then
+    M.report_error(ws, {
+      kind = "no_project",
+      message = "Select a project before copying the worker workflow",
+    }, "projects.worker_workflow")
+    return false
+  end
+  local project_id = project.id
+  local token = next_token(ws, "workflow")
+  set_status(ws, "info", "Loading worker workflow...")
+  backend.call("projects", "worker_workflow", {
+    project_id = model.input_id(project),
+  }, function(err, result)
+    if not token_ok(ws, "workflow", token) then
+      return
+    end
+    local current = selected_project(ws)
+    if not current or tostring(current.id) ~= tostring(project_id) then
+      return
+    end
+    if err then
+      M.report_error(ws, err, "projects.worker_workflow")
+      return
+    end
+    local text = type(result) == "table" and result.text or nil
+    if type(text) ~= "string" or text == "" then
+      M.report_error(ws, {
+        kind = "empty_workflow",
+        message = "Worker workflow text is empty",
+      }, "projects.worker_workflow")
+      return
+    end
+    local copied = copy_to_clipboard(text)
+    if copied == "failed" then
+      M.report_error(ws, {
+        kind = "clipboard_failed",
+        message = "Could not copy worker workflow to the clipboard or a Vim register",
+      }, "projects.worker_workflow")
+      return
+    end
+    if copied == "register" then
+      set_status(
+        ws,
+        "warn",
+        "Clipboard unavailable; worker workflow copied to Vim register \". "
+          .. "In the manager terminal, press <C-\\><C-n>\"\"pi to paste"
+      )
+      return
+    end
+    set_status(ws, "success", "Worker workflow copied to clipboard; paste it into an existing manager")
+  end)
+  return true
 end
 
 function M.open_help_dialog()
