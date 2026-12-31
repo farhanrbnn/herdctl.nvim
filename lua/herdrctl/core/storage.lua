@@ -36,6 +36,11 @@ function M.default_machines_path(opts)
   return opts.machines_path or (M.default_dir(opts) .. "/machines.json")
 end
 
+function M.default_inbox_state_path(opts)
+  opts = opts or {}
+  return opts.inbox_state_path or (M.default_dir(opts) .. "/inbox-state.json")
+end
+
 function M.new(opts)
   opts = opts or {}
   local self = setmetatable({}, Storage)

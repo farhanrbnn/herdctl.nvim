@@ -1101,6 +1101,23 @@ t.test("projects.worker_workflow returns project-specific safe text and validate
     "Do not automatically migrate existing background jobs, start services, edit repository policy files, deploy, or merge",
     "How to tell when a worker is missing",
     "Failure handling",
+    "Inbox messages, revisions, and Tech Lead decisions",
+    "HERDR_INBOX",
+    "Only `urgent`, `critical`, and `high` priorities are urgent",
+    "superseded plan revision is stale even if it was never answered",
+    "re-reads all messages for the same `planId` before sending",
+    "[HERDR INBOX ACTION] message=<id> plan=<planId> action=<action>",
+    "Tech Lead note: <note>",
+    "Plans allow `approve`, `revise`, or `reject` with an optional note",
+    "non-plan messages allow only `reply` with a required non-empty note",
+    "never auto-send, force delivery, redirect to another manager, or silently retry an uncertain send",
+    "PR attribution for authorized PRs",
+    "HERDR_PR",
+    "\"worker_role\":\"<backend|frontend|qa>\"",
+    "\"assignment\":\"<ASSIGNMENT_ID>\"",
+    "Do not merge, deploy, force-push, or perform any other GitHub mutation",
+    "never reuse or relabel another project's PR",
+    "Plugin PR listing and inspection are read-only",
   }
   for _, needle in ipairs(required) do
     t.assert_contains(text, needle)
