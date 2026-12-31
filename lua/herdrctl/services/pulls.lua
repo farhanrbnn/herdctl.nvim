@@ -384,7 +384,8 @@ local function parse_pr_markers(body, project_id)
     local block = body:sub(open_start + 4, close_start - 1)
     local trimmed = U.trim(block) or ""
     local lower = trimmed:lower()
-    if lower:sub(1, 8) == "herdr_pr" then
+    local marker_prefix = lower:sub(1, 8)
+    if marker_prefix == "herdr_pr" or marker_prefix == "herdr-pr" then
       local rest = trimmed:sub(9)
       if rest:sub(1, 1) == ":" then
         rest = rest:sub(2)
@@ -543,6 +544,19 @@ local function normalize_pull(raw, project_id, opts)
       project_id = project_id,
     })
   end
+  if marker and marker.present and not marker.foreign
+    and type(marker.machine) == "string" and marker.machine ~= ""
+    and opts.project_machine ~= nil and marker.machine ~= opts.project_machine
+  then
+    return nil, "machine_mismatch", E.new("mismatch", string.format(
+      "Pull request #%s marker machine '%s' does not match project machine '%s'.",
+      tostring(number), tostring(marker.machine), tostring(opts.project_machine)), {
+      field = "machine",
+      pull_number = number,
+      marker_machine = marker.machine,
+      project_machine = opts.project_machine,
+    })
+  end
   if opts.repo_slug ~= nil then
     local pr_repo = ProjectExec.github_repo_from_pr_url(url)
     if pr_repo ~= opts.repo_slug then
@@ -668,7 +682,10 @@ function M.list(input, cb)
       end
       local pulls = {}
       for _, raw in ipairs(data) do
-        local pull, skip_reason, pull_err = normalize_pull(raw, project_id, { repo_slug = slug })
+        local pull, skip_reason, pull_err = normalize_pull(raw, project_id, {
+          repo_slug = slug,
+          project_machine = machine,
+        })
         if not pull and skip_reason == nil then
           return finish(pull_err)
         end
@@ -730,7 +747,10 @@ function M.get(input, cb)
           source = "gh",
         }))
       end
-      local pull, _, pull_err = normalize_pull(data, project_id, { repo_slug = slug })
+      local pull, _, pull_err = normalize_pull(data, project_id, {
+        repo_slug = slug,
+        project_machine = machine,
+      })
       if not pull then
         return finish(pull_err)
       end

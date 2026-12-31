@@ -477,6 +477,18 @@ t.test("inbox.respond sends the exact confirmed wire text and blocks malformed, 
   t.assert_eq(after.decision, "approve")
   t.assert_eq(after.stale, false)
 
+  -- Reading after a decision must record read state without losing decision state.
+  local read_after_err, read_after = t.call(inbox.read, {
+    project_id = project.id,
+    id = "plan-1",
+  })
+  t.assert_nil(read_after_err)
+  t.assert_eq(read_after.message.unread, false)
+  t.assert_eq(read_after.message.decision, "approve")
+  local after_read = find_message(inbox, project.id, "plan-1")
+  t.assert_eq(after_read.unread, false)
+  t.assert_eq(after_read.decision, "approve")
+
   local dup_err, dup_result = t.call(inbox.respond, base)
   t.assert_true(dup_result == nil)
   t.assert_error(dup_err, "duplicate", "duplicate")
@@ -786,6 +798,12 @@ t.test("inbox.respond guards concurrent decisions and uncertain sends without re
     kind = "plan",
     managerTerminal = "t1m",
   })
+  write_message(inbox_dir, "plan-f.md", {
+    id = "plan-f",
+    planId = "plan-f",
+    kind = "plan",
+    managerTerminal = "t1m",
+  })
   set_manager(fake, project.id, "t1m")
   fake:script("send_cmd.sh", [[
 sleep 0.15
@@ -842,7 +860,23 @@ cat "$FAKE_HC_DIR/send.json"]])
   local retry_err, retry_result = t.call(inbox.respond, timeout_input)
   t.assert_true(retry_result == nil)
   t.assert_error(retry_err, "uncertain_delivery", "uncertain")
+  t.assert_eq(retry_err.uncertain, true)
+  t.assert_eq(retry_err.delivered, false)
   t.assert_eq(#send_calls(fake), 1, "uncertain delivery must block a duplicate send")
+
+  -- Restart after uncertainty: durable reservation blocks retry without even
+  -- verifying or calling the manager again.
+  t.configure(fake, { inbox = { send_timeout_ms = 80 } })
+  inbox = require("herdrctl.services.inbox")
+  fake:clear_log()
+  local restart_uncertain_err, restart_uncertain = t.call(inbox.respond, timeout_input)
+  t.assert_true(restart_uncertain == nil)
+  t.assert_error(restart_uncertain_err, "uncertain_delivery", "uncertain")
+  t.assert_eq(restart_uncertain_err.uncertain, true)
+  t.assert_eq(restart_uncertain_err.delivered, false)
+  t.assert_eq(restart_uncertain_err.reservation_status, "uncertain")
+  t.assert_eq(#fake:calls(), 0, "restart after uncertainty must fail closed before manager verification")
+  t.assert_eq(#send_calls(fake), 0)
 
   -- Definite hc send failure also leaves state undecided and does not retry.
   pcall(vim.uv.fs_unlink, fake.dir .. "/send_cmd.sh")
@@ -852,14 +886,217 @@ cat "$FAKE_HC_DIR/send.json"]])
   })
   t.configure(fake, {})
   inbox = require("herdrctl.services.inbox")
+  local fail_message = find_message(inbox, project.id, "plan-f")
+  local fail_input = respond_input(project.id, fail_message, "approve", "fail send")
   fake:clear_log()
-  local fail_err, fail_result = t.call(inbox.respond, timeout_input)
+  local fail_err, fail_result = t.call(inbox.respond, fail_input)
   t.assert_true(fail_result == nil)
   t.assert_error(fail_err, "hc_failed", "send failed")
   t.assert_eq(fail_err.sent, false)
+  t.assert_eq(fail_err.delivered, false)
+  t.assert_eq(fail_err.uncertain, true)
   t.assert_eq(#send_calls(fake), 1)
-  local after_fail = find_message(inbox, project.id, "plan-u")
+  local after_fail = find_message(inbox, project.id, "plan-f")
   t.assert_eq(after_fail.decision, nil)
+  local fail_retry_err, fail_retry = t.call(inbox.respond, fail_input)
+  t.assert_true(fail_retry == nil)
+  t.assert_error(fail_retry_err, "uncertain_delivery", "uncertain")
+  t.assert_eq(#send_calls(fake), 1)
+end)
+
+local function spawn_inbox_client(fake, input, output_path)
+  local script_path = output_path .. ".lua"
+  local env = {
+    FAKE_HC_DIR = fake.dir,
+    FAKE_HC_LOG = fake.log,
+    FAKE_GH_DIR = fake.dir,
+    FAKE_GH_LOG = fake.gh_log,
+  }
+  local script = string.format([[
+package.path = %s .. "/?.lua;" .. %s .. "/lua/?.lua;" .. %s .. "/lua/?/init.lua;" .. (package.path or "")
+local inbox = require("herdrctl.services.inbox")
+inbox.configure({
+  hc_path = %s,
+  data_dir = %s,
+  env = %s,
+  timeout_ms = 4000,
+})
+local done = false
+inbox.respond(%s, function(err, result)
+  done = true
+  local out = { err = err, result = result }
+  local file = assert(io.open(%s, "wb"))
+  file:write(vim.json.encode(out))
+  file:close()
+end)
+vim.wait(5000, function() return done end, 5)
+if not done then os.exit(2) end
+os.exit(0)
+]], vim.inspect(t.root), vim.inspect(t.root), vim.inspect(t.root),
+    vim.inspect(fake.hc_path), vim.inspect(fake.data_dir), vim.inspect(env),
+    vim.inspect(input), vim.inspect(output_path))
+  t.write_file(script_path, script)
+  return script_path
+end
+
+t.test("two independent clients racing one decision share one durable reservation and one send", function()
+  local fake, projects, inbox = setup()
+  local repo = make_repo(fake, "process-race")
+  local project = add_local_project(projects, "Process Race", repo)
+  write_message(inbox_dir_for(repo), "plan-race.md", {
+    id = "plan-race",
+    planId = "plan-race",
+    kind = "plan",
+    managerTerminal = "t1m",
+  })
+  set_manager(fake, project.id, "t1m")
+  fake:script("send_cmd.sh", [[
+sleep 0.25
+printf 'SEND\n' >> "$FAKE_HC_DIR/sends.log"
+cat "$FAKE_HC_DIR/send.json"]])
+  local message = find_message(inbox, project.id, "plan-race")
+  local input = respond_input(project.id, message, "approve", "race")
+  local out1 = fake.base .. "/client1.json"
+  local out2 = fake.base .. "/client2.json"
+  local script1 = spawn_inbox_client(fake, input, out1)
+  local script2 = spawn_inbox_client(fake, input, out2)
+  local nvim = (vim.v.progpath and vim.v.progpath ~= "") and vim.v.progpath or "nvim"
+  local proc1 = vim.system({ nvim, "--headless", "-u", "NONE", "-l", script1 }, { text = true })
+  local proc2 = vim.system({ nvim, "--headless", "-u", "NONE", "-l", script2 }, { text = true })
+  local result1 = proc1:wait()
+  local result2 = proc2:wait()
+  t.assert_eq(result1.code, 0, "client 1 failed: " .. tostring(result1.stderr or ""))
+  t.assert_eq(result2.code, 0, "client 2 failed: " .. tostring(result2.stderr or ""))
+  local data1 = vim.json.decode(t.read_file(out1))
+  local data2 = vim.json.decode(t.read_file(out2))
+  t.assert_true(data1 ~= nil and data2 ~= nil)
+  local successes, errors = 0, 0
+  for _, data in ipairs({ data1, data2 }) do
+    if data.err == nil then
+      successes = successes + 1
+      t.assert_eq(data.result.sent, true)
+      t.assert_eq(data.result.decision, "approve")
+    else
+      errors = errors + 1
+      t.assert_true(data.err.kind == "uncertain_delivery" or data.err.kind == "duplicate",
+        "loser should fail closed: " .. vim.inspect(data.err))
+      if data.err.kind == "duplicate" then
+        t.assert_eq(data.err.delivered, true)
+        t.assert_eq(data.err.uncertain, false)
+      else
+        t.assert_eq(data.err.uncertain, true)
+        t.assert_eq(data.err.delivered, false)
+      end
+    end
+  end
+  t.assert_eq(successes, 1)
+  t.assert_eq(errors, 1)
+  local sends_log = t.read_file(fake.dir .. "/sends.log") or ""
+  local send_count = 0
+  for line in sends_log:gmatch("[^\n]+") do
+    if line == "SEND" then
+      send_count = send_count + 1
+    end
+  end
+  t.assert_eq(send_count, 1, "two independent clients must produce exactly one fake send")
+  local final = find_message(inbox, project.id, "plan-race")
+  t.assert_eq(final.decision, "approve")
+  t.assert_eq(final.stale, false)
+end)
+
+t.test("inbox handles post-send state write errors durably, recovers delivered decisions, and fails closed on unsecured state", function()
+  local fake, projects, inbox = setup()
+  local repo = make_repo(fake, "state-errors")
+  local project = add_local_project(projects, "State Errors", repo)
+  local inbox_dir = inbox_dir_for(repo)
+  write_message(inbox_dir, "plan-state.md", {
+    id = "plan-state",
+    planId = "plan-state",
+    kind = "plan",
+    managerTerminal = "t1m",
+  })
+  write_message(inbox_dir, "plan-secure.md", {
+    id = "plan-secure",
+    planId = "plan-secure",
+    kind = "plan",
+    managerTerminal = "t1m",
+  })
+  set_manager(fake, project.id, "t1m")
+  local state_dir = fake.base .. "/state-store"
+  local state_path = state_dir .. "/inbox-state.json"
+  t.configure(fake, { inbox = { inbox_state_path = state_path } })
+  inbox = require("herdrctl.services.inbox")
+  fake:script("send_cmd.sh", "rm -f " .. vim.fn.shellescape(state_path)
+    .. "\nmkdir -p " .. vim.fn.shellescape(state_path)
+    .. "\ncat \"$FAKE_HC_DIR/send.json\"")
+  local message = find_message(inbox, project.id, "plan-state")
+  local input = respond_input(project.id, message, "approve", "state failure")
+  fake:clear_log()
+
+  local err, result = t.call(inbox.respond, input)
+  t.assert_true(result == nil)
+  t.assert_error(err, "state_error", "delivered")
+  t.assert_eq(err.sent, true)
+  t.assert_eq(err.delivered, true)
+  t.assert_eq(err.uncertain, false)
+  t.assert_eq(err.decision, "approve")
+  t.assert_eq(#send_calls(fake), 1)
+  local reservation_dir = state_dir .. "/inbox-reservations"
+  local reservation_files = vim.fn.glob(reservation_dir .. "/*.json", false, true)
+  t.assert_eq(#reservation_files, 1)
+  local reservation = vim.json.decode(t.read_file(reservation_files[1]))
+  t.assert_eq(reservation.status, "delivered")
+  t.assert_eq(reservation.action, "approve")
+
+  -- Repair the state location and restart: the durable delivered reservation
+  -- blocks a duplicate send and is distinguished from uncertainty.
+  vim.fn.delete(state_path, "rf")
+  t.configure(fake, { inbox = { inbox_state_path = state_path } })
+  inbox = require("herdrctl.services.inbox")
+  fake:clear_log()
+  local repeat_err, repeat_result = t.call(inbox.respond, input)
+  t.assert_true(repeat_result == nil)
+  t.assert_error(repeat_err, "duplicate", "delivered")
+  t.assert_eq(repeat_err.delivered, true)
+  t.assert_eq(repeat_err.uncertain, false)
+  t.assert_eq(repeat_err.decision, "approve")
+  t.assert_eq(#fake:calls(), 0, "delivered reservation must block before manager verification")
+  t.assert_eq(#send_calls(fake), 0)
+  local listed = find_message(inbox, project.id, "plan-state")
+  t.assert_eq(listed.decision, "approve")
+
+  -- Reading recovers the delivered decision into the separately persisted state.
+  local read_err, read_result = t.call(inbox.read, {
+    project_id = project.id,
+    id = "plan-state",
+  })
+  t.assert_nil(read_err)
+  t.assert_eq(read_result.message.decision, "approve")
+  local state_file = t.read_file(state_path)
+  t.assert_true(type(state_file) == "string" and state_file:find("approve", 1, true) ~= nil)
+
+  -- If the state lock cannot be secured (owned by a live process), fail closed
+  -- before creating a reservation or sending.
+  local secure_message = find_message(inbox, project.id, "plan-secure")
+  local secure_input = respond_input(project.id, secure_message, "approve", "locked")
+  local lock_path = state_path .. ".lock"
+  t.write_file(lock_path, vim.json.encode({
+    pid = vim.fn.getpid(),
+    token = "other-owner",
+    created_at = "now",
+  }))
+  t.configure(fake, { inbox = { inbox_state_path = state_path, state_lock_timeout_ms = 100 } })
+  inbox = require("herdrctl.services.inbox")
+  fake:clear_log()
+  local lock_err, lock_result = t.call(inbox.respond, secure_input)
+  t.assert_true(lock_result == nil)
+  t.assert_error(lock_err, "storage_error", "lock")
+  t.assert_eq(lock_err.sent, false)
+  t.assert_eq(#send_calls(fake), 0)
+  pcall(vim.uv.fs_unlink, lock_path)
+  -- No reservation was created for the blocked send.
+  local msg_files = vim.fn.glob(reservation_dir .. "/*.json", false, true)
+  t.assert_eq(#msg_files, 1)
 end)
 
 t.test("inbox supports remote projects through hc exec --on argv and preserves source files", function()

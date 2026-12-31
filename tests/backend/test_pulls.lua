@@ -315,6 +315,144 @@ t.test("pulls.get returns a normalized pull and rejects foreign markers, wrong r
   assert_read_only_gh(fake)
 end)
 
+t.test("pulls recognizes actual herdr-pr and herdr-manager-review markers and filters foreign/conflicting markers", function()
+  local fake, projects, pulls = setup()
+  local repo = make_repo(fake, "pr-hyphen-markers")
+  local project = add_local_project(projects, "PR Hyphen Markers", repo)
+  local pid = project.id
+  local matching_body = "Description\n\n<!-- herdr-pr project=" .. pid .. " worker=backend assignment=job-b1 -->\n"
+    .. "<!-- herdr-manager-review status=passed commit=abc1234 -->"
+  local minimal_body = "<!-- herdr-pr project=" .. pid .. " worker=qa assignment=job-q -->"
+  fake:fixture("gh_pr_list", {
+    {
+      number = 41,
+      title = "Actual marker PR",
+      url = "https://github.com/acme/repo/pull/41",
+      state = "OPEN",
+      author = { login = "alice" },
+      body = matching_body,
+    },
+    {
+      number = 42,
+      title = "Foreign ID PR",
+      url = "https://github.com/acme/repo/pull/42",
+      state = "OPEN",
+      author = { login = "bob" },
+      body = "<!-- herdr-pr project=foreign-project worker=frontend assignment=job-f -->\n"
+        .. "<!-- herdr-manager-review status=passed commit=def5678 -->",
+    },
+    {
+      number = 43,
+      title = "Conflicting herdr-pr PR",
+      url = "https://github.com/acme/repo/pull/43",
+      state = "OPEN",
+      author = { login = "carol" },
+      body = "<!-- herdr-pr project=" .. pid .. " worker=backend assignment=job-a -->\n"
+        .. "<!-- herdr-pr project=" .. pid .. " worker=frontend assignment=job-b -->",
+    },
+    {
+      number = 44,
+      title = "Conflicting JSON and herdr-pr PR",
+      url = "https://github.com/acme/repo/pull/44",
+      state = "OPEN",
+      author = { login = "dave" },
+      body = marker(pid, "backend", "job-json", "local") .. "\n"
+        .. "<!-- herdr-pr project=" .. pid .. " worker=frontend assignment=job-hyphen -->",
+    },
+    {
+      number = 45,
+      title = "Matching JSON and herdr-pr PR",
+      url = "https://github.com/acme/repo/pull/45",
+      state = "OPEN",
+      author = { login = "erin" },
+      body = marker(pid, "backend", "job-b1", "local") .. "\n"
+        .. "<!-- herdr-pr project=" .. pid .. " worker=backend assignment=job-b1 -->\n"
+        .. "<!-- herdr-manager-review status=passed commit=abc1234 -->",
+    },
+    {
+      number = 46,
+      title = "Wrong machine marker PR",
+      url = "https://github.com/acme/repo/pull/46",
+      state = "OPEN",
+      author = { login = "frank" },
+      body = "<!-- herdr-pr project=" .. pid .. " worker=backend assignment=job-m machine=prod -->",
+    },
+    {
+      number = 47,
+      title = "Minimal herdr-pr PR",
+      url = "https://github.com/acme/repo/pull/47",
+      state = "OPEN",
+      author = { login = "gina" },
+      body = minimal_body,
+    },
+  })
+  fake:clear_log()
+
+  local err, result = t.call(pulls.list, { project_id = pid }, { expect_async = true })
+  t.assert_nil(err)
+  t.assert_eq(#result.pulls, 3)
+  local by_number = {}
+  for _, pull in ipairs(result.pulls) do
+    by_number[pull.number] = pull
+  end
+  t.assert_eq(by_number[41].worker, "backend")
+  t.assert_eq(by_number[41].assignment, "job-b1")
+  t.assert_contains(by_number[41].body, "<!-- herdr-pr project=" .. pid)
+  t.assert_contains(by_number[41].body, "<!-- herdr-manager-review status=passed commit=abc1234 -->")
+  t.assert_eq(by_number[45].worker, "backend")
+  t.assert_eq(by_number[45].assignment, "job-b1")
+  t.assert_eq(by_number[47].worker, "qa")
+  t.assert_eq(by_number[47].assignment, "job-q")
+  t.assert_true(by_number[42] == nil, "foreign herdr-pr project id must be filtered")
+  t.assert_true(by_number[43] == nil, "conflicting herdr-pr markers must be filtered")
+  t.assert_true(by_number[44] == nil, "conflicting JSON and herdr-pr markers must be filtered")
+  t.assert_true(by_number[46] == nil, "machine mismatch marker must be filtered")
+  assert_read_only_gh(fake)
+
+  fake:fixture("gh_pr_view", {
+    number = 41,
+    title = "Actual marker PR",
+    url = "https://github.com/acme/repo/pull/41",
+    state = "OPEN",
+    author = { login = "alice" },
+    body = matching_body,
+    statusCheckRollup = {},
+  })
+  local get_err, got = t.call(pulls.get, { project_id = pid, number = 41 })
+  t.assert_nil(get_err)
+  t.assert_eq(got.pull.worker, "backend")
+  t.assert_eq(got.pull.assignment, "job-b1")
+  t.assert_eq(got.pull.author, "alice")
+  t.assert_contains(got.pull.body, "herdr-manager-review")
+
+  fake:fixture("gh_pr_view", {
+    number = 42,
+    title = "Foreign ID PR",
+    url = "https://github.com/acme/repo/pull/42",
+    state = "OPEN",
+    author = { login = "bob" },
+    body = "<!-- herdr-pr project=foreign-project worker=frontend assignment=job-f -->\n"
+      .. "<!-- herdr-manager-review status=passed commit=def5678 -->",
+  })
+  local foreign_err, foreign = t.call(pulls.get, { project_id = pid, number = 42 })
+  t.assert_true(foreign == nil)
+  t.assert_error(foreign_err, "mismatch", "foreign-project")
+
+  fake:fixture("gh_pr_view", {
+    number = 43,
+    title = "Conflicting herdr-pr PR",
+    url = "https://github.com/acme/repo/pull/43",
+    state = "OPEN",
+    author = { login = "carol" },
+    body = "<!-- herdr-pr project=" .. pid .. " worker=backend assignment=job-a -->\n"
+      .. "<!-- herdr-pr project=" .. pid .. " worker=frontend assignment=job-b -->",
+  })
+  local conflict_err, conflict = t.call(pulls.get, { project_id = pid, number = 43 })
+  t.assert_true(conflict == nil)
+  t.assert_error(conflict_err, "invalid_marker", "conflicting")
+  assert_read_only_gh(fake)
+end)
+
 t.test("pulls validates input and handles malformed CLI output", function()
   local fake, projects, pulls = setup()
   local repo = make_repo(fake, "pr-errors")

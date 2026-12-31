@@ -1,6 +1,7 @@
 -- Repository inbox: bounded reads of herdr-inbox Markdown messages in the
--- Git common directory, persisted read/decision state, and explicitly
--- confirmed Herdr actions with revision and live-manager revalidation.
+-- Git common directory, persisted read/decision state, durable cross-process
+-- send reservations, and explicitly confirmed Herdr actions with revision and
+-- live-manager revalidation.
 
 local E = require("herdrctl.core.errors")
 local Storage = require("herdrctl.core.storage")
@@ -15,9 +16,10 @@ local config = {}
 local exec_obj
 local state_storage
 local operation_queues = {}
-local uncertain_sends = {}
 
 local DEFAULT_TIMEOUT_MS = 30000
+local DEFAULT_LOCK_TIMEOUT_MS = 2000
+local DEFAULT_LOCK_STALE_MS = 5000
 
 local function positive_number(value, fallback)
   if type(value) == "number" and value > 0 then
@@ -36,7 +38,6 @@ end
 function M.configure(input)
   config = vim.deepcopy(type(input) == "table" and input or {})
   operation_queues = {}
-  uncertain_sends = {}
   rebuild()
   return M
 end
@@ -83,6 +84,13 @@ local function enqueue(project_id, task)
     end
   end
   run_next()
+end
+
+local function acquire_state_lock(cb)
+  Storage.acquire_lock(state_storage.path .. ".lock", {
+    timeout_ms = positive_number(config.state_lock_timeout_ms, DEFAULT_LOCK_TIMEOUT_MS),
+    stale_ms = positive_number(config.state_lock_stale_ms, DEFAULT_LOCK_STALE_MS),
+  }, cb)
 end
 
 local function load_state()
@@ -132,6 +140,117 @@ end
 
 local function repository_key(machine, common_dir)
   return U.file_sha256(tostring(machine) .. "\0" .. tostring(common_dir))
+end
+
+local function reservation_dir()
+  return vim.fn.fnamemodify(state_storage.path, ":h") .. "/inbox-reservations"
+end
+
+local function reservation_path(repo_key, message_id)
+  return reservation_dir() .. "/" .. tostring(repo_key) .. "-" .. U.file_sha256(tostring(message_id)):sub(1, 32) .. ".json"
+end
+
+local function load_reservation(path)
+  local storage = Storage.new({ path = path })
+  local data, err = storage:load(nil)
+  if err then
+    return nil, err
+  end
+  if data == nil then
+    return nil, nil
+  end
+  if type(data) ~= "table" then
+    return nil, E.new("storage_corrupt", "Inbox send reservation must contain a JSON object: " .. tostring(path), {
+      path = path,
+    })
+  end
+  return data, nil
+end
+
+local function read_existing_reservation(path)
+  local stat, stat_err = vim.uv.fs_lstat(path)
+  if not stat then
+    local reason = tostring(stat_err or "")
+    if reason:find("ENOENT", 1, true) or reason:lower():find("no such file", 1, true) then
+      return nil, nil, false
+    end
+    return nil, E.new("storage_error", "Failed to inspect inbox send reservation: " .. path, {
+      path = path,
+      cause = reason,
+    }), true
+  end
+  local record, err = load_reservation(path)
+  if err then
+    return nil, err, true
+  end
+  if record == nil then
+    return nil, E.new("storage_corrupt", "Inbox send reservation is empty: " .. path, {
+      path = path,
+    }), true
+  end
+  return record, nil, true
+end
+
+local function save_reservation(path, record)
+  local storage = Storage.new({ path = path })
+  local ok, err = storage:save(record)
+  if not ok then
+    return nil, err
+  end
+  return true, nil
+end
+
+local function reservation_block_error(existing, message)
+  local status = type(existing) == "table" and tostring(existing.status or "reserved") or "reserved"
+  local id = existing and existing.message_id or (message and message.id)
+  if status == "delivered" then
+    return E.new("duplicate", string.format(
+      "Decision for message '%s' was already delivered; duplicate sends are blocked.",
+      tostring(id)), {
+      field = "id",
+      id = id,
+      plan_id = existing and existing.plan_id or (message and message.planId) or nil,
+      decision = existing and existing.action or nil,
+      action = existing and existing.action or nil,
+      revision_token = existing and existing.revision_token or (message and message.revision_token) or nil,
+      delivered = true,
+      sent = true,
+      uncertain = false,
+      reservation_status = "delivered",
+    })
+  end
+  return E.new("uncertain_delivery", string.format(
+    "A previous send attempt for message '%s' has uncertain delivery (reservation status=%s); verify the manager terminal before retrying.",
+    tostring(id), status), {
+    field = "id",
+    id = id,
+    plan_id = existing and existing.plan_id or (message and message.planId) or nil,
+    action = existing and existing.action or nil,
+    revision_token = existing and existing.revision_token or (message and message.revision_token) or nil,
+    sent = false,
+    delivered = false,
+    uncertain = true,
+    delivery_uncertain = true,
+    reservation_status = status,
+  })
+end
+
+local function make_reservation(repo_key, message, action, note)
+  local now = U.iso8601()
+  return {
+    version = 1,
+    repo_key = repo_key,
+    message_id = message.id,
+    plan_id = message.planId,
+    manager_terminal = message.managerTerminal,
+    revision_token = message.revision_token,
+    action = action,
+    note = note ~= "" and note or nil,
+    status = "reserved",
+    created_at = now,
+    updated_at = now,
+    pid = vim.fn.getpid(),
+  }
 end
 
 local function snapshot_limits()
@@ -206,9 +325,18 @@ local function read_snapshot(project, cb)
   end)
 end
 
-local function public_message(message, repo)
+local function public_message(message, repo, repo_key)
   local read_entry = repo and type(repo.reads) == "table" and repo.reads[message.id] or nil
   local decision_entry = repo and type(repo.decisions) == "table" and repo.decisions[message.id] or nil
+  if type(decision_entry) ~= "table" and type(repo_key) == "string" then
+    local reserved = load_reservation(reservation_path(repo_key, message.id))
+    if type(reserved) == "table" and reserved.status == "delivered" then
+      decision_entry = {
+        action = reserved.action,
+        revision_token = reserved.revision_token,
+      }
+    end
+  end
   local unread = true
   if type(read_entry) == "table" and read_entry.revision_token == message.revision_token then
     unread = false
@@ -283,6 +411,8 @@ local function duplicate_error(message, existing)
     plan_id = message.planId,
     decision = existing and existing.action or nil,
     revision_token = message.revision_token,
+    delivered = true,
+    uncertain = false,
   })
 end
 
@@ -316,7 +446,7 @@ function M.list(input, cb)
       local unread_count = 0
       local urgent_count = 0
       for _, message in ipairs(snapshot.messages) do
-        local public = public_message(message, repo)
+        local public = public_message(message, repo, key)
         if public.unread then
           unread_count = unread_count + 1
         end
@@ -348,27 +478,67 @@ local function read_run(project_id, id, done)
     if not message then
       return done(not_found_message(id))
     end
-    local state, state_err = load_state()
-    if not state then
-      return done(state_err)
-    end
     local machine = ProjectExec.project_machine(project)
     local key = repository_key(machine, snapshot.common_dir)
-    local repo, repo_err = repo_state(state, key, true)
-    if not repo then
-      return done(repo_err)
-    end
-    repo.reads[id] = {
-      revision_token = message.revision_token,
-      read_at = U.iso8601(),
-    }
-    local ok, save_err = state_storage:save(state)
-    if not ok then
-      return done(save_err)
-    end
-    local public = public_message(message, repo)
-    public.body = message.body
-    done(nil, { message = public })
+    acquire_state_lock(function(lock_err, release_lock)
+      if lock_err then
+        return done(lock_err)
+      end
+      local lock_released = false
+      local function release_once()
+        if lock_released then
+          return
+        end
+        lock_released = true
+        release_lock()
+      end
+      local ok, thrown = xpcall(function()
+        local state, state_err = load_state()
+        if not state then
+          release_once()
+          return done(state_err)
+        end
+        local repo, repo_err = repo_state(state, key, true)
+        if not repo then
+          release_once()
+          return done(repo_err)
+        end
+        -- Recover a delivered decision from durable reservations if a prior
+        -- post-send state write failed.
+        local res_path = reservation_path(key, id)
+        local reserved = select(1, read_existing_reservation(res_path))
+        if type(reserved) == "table" and reserved.status == "delivered" then
+          local existing = repo.decisions[id]
+          if type(existing) ~= "table" or existing.revision_token ~= reserved.revision_token then
+            repo.decisions[id] = {
+              action = reserved.action,
+              note = reserved.note,
+              revision_token = reserved.revision_token,
+              plan_id = reserved.plan_id,
+              manager_terminal = reserved.manager_terminal,
+              decided_at = reserved.delivered_at or reserved.updated_at or U.iso8601(),
+            }
+          end
+        end
+        repo.reads[id] = {
+          revision_token = message.revision_token,
+          read_at = U.iso8601(),
+        }
+        local saved, save_err = state_storage:save(state)
+        if not saved then
+          release_once()
+          return done(save_err)
+        end
+        release_once()
+        local public = public_message(message, repo, key)
+        public.body = message.body
+        done(nil, { message = public })
+      end, debug.traceback)
+      if not ok then
+        release_once()
+        done(E.new("internal_error", tostring(thrown)))
+      end
+    end)
   end)
 end
 
@@ -575,6 +745,28 @@ local function verify_live_manager(project, target, cb)
   end)
 end
 
+local function check_existing_reservation(res_path, message)
+  local existing, res_err, exists = read_existing_reservation(res_path)
+  if res_err then
+    return nil, E.new("uncertain_delivery", string.format(
+      "A send reservation exists for message '%s' but could not be read; refusing to send. %s",
+      tostring(message.id), tostring(res_err.message)), {
+      field = "id",
+      id = message.id,
+      sent = false,
+      delivered = false,
+      uncertain = true,
+      delivery_uncertain = true,
+      reservation_corrupt = true,
+      cause_kind = res_err.kind,
+    })
+  end
+  if exists and existing ~= nil then
+    return nil, reservation_block_error(existing, message)
+  end
+  return true, nil
+end
+
 local function respond_run(project_id, input, done)
   local project, project_err = exec_obj:load_project(project_id)
   if not project then
@@ -618,6 +810,10 @@ local function respond_run(project_id, input, done)
     if type(existing) == "table" and existing.revision_token == message.revision_token then
       return done(duplicate_error(message, existing))
     end
+    local existing_res_ok, existing_res_err = check_existing_reservation(reservation_path(key, message.id), message)
+    if not existing_res_ok then
+      return done(existing_res_err)
+    end
 
     verify_live_manager(project, input.managerTerminal, function(manager_err, manager)
       if manager_err then
@@ -657,114 +853,195 @@ local function respond_run(project_id, input, done)
           return done(fresh_action_err)
         end
         local fresh_key = repository_key(machine, fresh.common_dir)
-        local fresh_state, fresh_state_err = load_state()
-        if not fresh_state then
-          return done(fresh_state_err)
-        end
-        local fresh_repo, fresh_repo_err = repo_state(fresh_state, fresh_key, false)
-        if fresh_repo_err then
-          return done(fresh_repo_err)
-        end
-        local fresh_existing = fresh_repo and fresh_repo.decisions[fresh_message.id]
-        if type(fresh_existing) == "table" and fresh_existing.revision_token == fresh_message.revision_token then
-          return done(duplicate_error(fresh_message, fresh_existing))
-        end
-        local attempt_key = table.concat({
-          tostring(state_storage.path),
-          fresh_key,
-          fresh_message.id,
-          fresh_message.revision_token,
-        }, "\0")
-        if uncertain_sends[attempt_key] then
-          return done(E.new("uncertain_delivery", "A previous send attempt for this message revision had uncertain delivery; verify the manager terminal before retrying.",
-            {
+        local res_path = reservation_path(fresh_key, fresh_message.id)
+
+        acquire_state_lock(function(lock_err, release_lock)
+          if lock_err then
+            return done(E.copy(lock_err, {
               sent = false,
-              uncertain = true,
-              delivery_uncertain = true,
               message_id = fresh_message.id,
-              plan_id = fresh_message.planId,
-              revision_token = fresh_message.revision_token,
               action = fresh_action,
             }), nil)
-        end
-
-        local wire = InboxCore.build_wire(fresh_message, fresh_action, fresh_note)
-        local timeout_ms = positive_number(config.send_timeout_ms, positive_number(config.timeout_ms, DEFAULT_TIMEOUT_MS))
-        exec_obj.cli:exec({ "send", input.managerTerminal, wire }, {
-          timeout_ms = timeout_ms,
-        }, function(send_err, out)
-          if send_err then
-            local extra = {
-              sent = false,
-              action = fresh_action,
-              message_id = fresh_message.id,
-              plan_id = fresh_message.planId,
-            }
-            if send_err.kind == "timeout" or send_err.signal ~= nil then
-              extra.uncertain = true
-              extra.delivery_uncertain = true
-              uncertain_sends[attempt_key] = {
-                action = fresh_action,
-                at = U.iso8601(),
-              }
+          end
+          local lock_released = false
+          local function release_once()
+            if lock_released then
+              return
             end
-            return done(E.copy(send_err, extra), nil)
+            lock_released = true
+            release_lock()
           end
-          if type(out) == "table" and type(out.code) == "number" and out.code ~= 0 then
-            return done(E.new("send_failed", string.format("hc send failed with exit code %s.", tostring(out.code)), {
-              sent = false,
-              exit_code = out.code,
-              action = fresh_action,
-              message_id = fresh_message.id,
-              plan_id = fresh_message.planId,
-            }), nil)
-          end
+          local lock_ok, lock_thrown = xpcall(function()
+            local fresh_state, fresh_state_err = load_state()
+            if not fresh_state then
+              release_once()
+              return done(fresh_state_err)
+            end
+            local fresh_repo, fresh_repo_err = repo_state(fresh_state, fresh_key, false)
+            if fresh_repo_err then
+              release_once()
+              return done(fresh_repo_err)
+            end
+            local fresh_existing = fresh_repo and fresh_repo.decisions[fresh_message.id]
+            if type(fresh_existing) == "table" and fresh_existing.revision_token == fresh_message.revision_token then
+              release_once()
+              return done(duplicate_error(fresh_message, fresh_existing))
+            end
+            local reservation = make_reservation(fresh_key, fresh_message, fresh_action, fresh_note)
+            local created, create_err = Storage.create_exclusive(res_path, reservation)
+            if not created then
+              release_once()
+              if create_err.exists or create_err.kind == "state_exists" then
+                local block_ok, block_err = check_existing_reservation(res_path, fresh_message)
+                if not block_ok then
+                  return done(block_err)
+                end
+                return done(E.new("uncertain_delivery", string.format(
+                  "A send reservation for message '%s' conflicted and could not be resolved; refusing to send.",
+                  tostring(fresh_message.id)), {
+                  field = "id",
+                  id = fresh_message.id,
+                  sent = false,
+                  delivered = false,
+                  uncertain = true,
+                  delivery_uncertain = true,
+                }), nil)
+              end
+              return done(E.copy(create_err, {
+                sent = false,
+                message_id = fresh_message.id,
+                action = fresh_action,
+              }), nil)
+            end
+            release_once()
 
-          local save_state, load_err = load_state()
-          if not save_state then
-            return done(E.new("state_error", "Action was delivered but decision state could not be loaded; do not retry automatically. " .. tostring(load_err and load_err.message or ""), {
-              sent = true,
-              delivered = true,
-              decision = fresh_action,
-              message_id = fresh_message.id,
-              plan_id = fresh_message.planId,
-              cause_kind = load_err and load_err.kind or nil,
-            }), nil)
+            local wire = InboxCore.build_wire(fresh_message, fresh_action, fresh_note)
+            local timeout_ms = positive_number(config.send_timeout_ms, positive_number(config.timeout_ms, DEFAULT_TIMEOUT_MS))
+            exec_obj.cli:exec({ "send", input.managerTerminal, wire }, {
+              timeout_ms = timeout_ms,
+            }, function(send_err, out)
+              if send_err then
+                reservation.status = "uncertain"
+                reservation.updated_at = U.iso8601()
+                reservation.error_kind = send_err.kind
+                reservation.error_message = send_err.message
+                local updated, update_err = save_reservation(res_path, reservation)
+                local extra = {
+                  sent = false,
+                  delivered = false,
+                  uncertain = true,
+                  delivery_uncertain = true,
+                  reservation_status = "uncertain",
+                  action = fresh_action,
+                  message_id = fresh_message.id,
+                  plan_id = fresh_message.planId,
+                  revision_token = fresh_message.revision_token,
+                }
+                if not updated then
+                  extra.reservation_saved = false
+                  extra.reservation_error = update_err and update_err.message or "failed to update reservation"
+                end
+                return done(E.copy(send_err, extra), nil)
+              end
+              if type(out) == "table" and type(out.code) == "number" and out.code ~= 0 then
+                reservation.status = "uncertain"
+                reservation.updated_at = U.iso8601()
+                reservation.error_kind = "send_failed"
+                reservation.error_message = "hc send failed with exit code " .. tostring(out.code)
+                save_reservation(res_path, reservation)
+                return done(E.new("send_failed", string.format("hc send failed with exit code %s.", tostring(out.code)), {
+                  sent = false,
+                  delivered = false,
+                  uncertain = true,
+                  delivery_uncertain = true,
+                  reservation_status = "uncertain",
+                  exit_code = out.code,
+                  action = fresh_action,
+                  message_id = fresh_message.id,
+                  plan_id = fresh_message.planId,
+                  revision_token = fresh_message.revision_token,
+                }), nil)
+              end
+
+              reservation.status = "delivered"
+              reservation.updated_at = U.iso8601()
+              reservation.delivered_at = U.iso8601()
+              local reservation_saved, reservation_save_err = save_reservation(res_path, reservation)
+              local function delivered_state_error(err, context)
+                return E.new("state_error", string.format(
+                  "Action was delivered but %s; do not retry automatically. %s",
+                  context, tostring(err and err.message or "")), {
+                  sent = true,
+                  delivered = true,
+                  uncertain = false,
+                  decision = fresh_action,
+                  action = fresh_action,
+                  message_id = fresh_message.id,
+                  plan_id = fresh_message.planId,
+                  revision_token = fresh_message.revision_token,
+                  reservation_saved = reservation_saved == true,
+                  reservation_status = reservation_saved and "delivered" or "reserved",
+                  cause_kind = err and err.kind or nil,
+                })
+              end
+
+              acquire_state_lock(function(lock2_err, release_lock2)
+                if lock2_err then
+                  return done(delivered_state_error(lock2_err, "decision state could not be secured"), nil)
+                end
+                local released2 = false
+                local function release2_once()
+                  if released2 then
+                    return
+                  end
+                  released2 = true
+                  release_lock2()
+                end
+                local save_ok, save_thrown = xpcall(function()
+                  local save_state, load_err = load_state()
+                  if not save_state then
+                    release2_once()
+                    return done(delivered_state_error(load_err, "decision state could not be loaded"), nil)
+                  end
+                  local save_repo, save_repo_err = repo_state(save_state, fresh_key, true)
+                  if not save_repo then
+                    release2_once()
+                    return done(delivered_state_error(save_repo_err, "decision state is malformed"), nil)
+                  end
+                  save_repo.decisions[fresh_message.id] = {
+                    action = fresh_action,
+                    note = fresh_note ~= "" and fresh_note or nil,
+                    revision_token = fresh_message.revision_token,
+                    plan_id = fresh_message.planId,
+                    manager_terminal = fresh_message.managerTerminal,
+                    decided_at = U.iso8601(),
+                    delivered = true,
+                  }
+                  local saved, save_err = state_storage:save(save_state)
+                  if not saved then
+                    release2_once()
+                    return done(delivered_state_error(save_err, "decision state could not be saved"), nil)
+                  end
+                  release2_once()
+                  if not reservation_saved then
+                    return done(delivered_state_error(reservation_save_err, "send reservation could not be marked delivered"), nil)
+                  end
+                  done(nil, {
+                    sent = true,
+                    decision = fresh_action,
+                  })
+                end, debug.traceback)
+                if not save_ok then
+                  release2_once()
+                  done(E.new("internal_error", tostring(save_thrown)))
+                end
+              end)
+            end)
+          end, debug.traceback)
+          if not lock_ok then
+            release_once()
+            done(E.new("internal_error", tostring(lock_thrown)))
           end
-          local save_repo, save_repo_err = repo_state(save_state, fresh_key, true)
-          if not save_repo then
-            return done(E.new("state_error", "Action was delivered but decision state is malformed; do not retry automatically.", {
-              sent = true,
-              delivered = true,
-              decision = fresh_action,
-              message_id = fresh_message.id,
-              plan_id = fresh_message.planId,
-              cause_kind = save_repo_err and save_repo_err.kind or nil,
-            }), nil)
-          end
-          save_repo.decisions[fresh_message.id] = {
-            action = fresh_action,
-            note = fresh_note ~= "" and fresh_note or nil,
-            revision_token = fresh_message.revision_token,
-            plan_id = fresh_message.planId,
-            manager_terminal = fresh_message.managerTerminal,
-            decided_at = U.iso8601(),
-          }
-          local ok, save_err = state_storage:save(save_state)
-          if not ok then
-            return done(E.new("state_error", "Action was delivered but decision state could not be saved; do not retry automatically. " .. tostring(save_err and save_err.message or ""), {
-              sent = true,
-              delivered = true,
-              decision = fresh_action,
-              message_id = fresh_message.id,
-              plan_id = fresh_message.planId,
-              cause_kind = save_err and save_err.kind or nil,
-            }), nil)
-          end
-          done(nil, {
-            sent = true,
-            decision = fresh_action,
-          })
         end)
       end)
     end)
