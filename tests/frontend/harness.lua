@@ -8,6 +8,135 @@ local original_env = vim.env.HERDR_NVIM
 local original_columns = vim.o.columns
 local original_lines = vim.o.lines
 
+local original_setreg = vim.fn.setreg
+local original_getreg = vim.fn.getreg
+local original_has = vim.fn.has
+local clipboard = {
+  provider_available = true,
+  failures = {},
+  copies = {},
+  calls = {},
+  reads = {},
+  fake_paste = "herdrctl isolated clipboard",
+}
+
+local function install_clipboard_isolation()
+  vim.g.clipboard = {
+    name = "herdrctl-spec-clipboard",
+    copy = {
+      ["+"] = function(lines, regtype)
+        table.insert(clipboard.copies, {
+          register = "+",
+          lines = vim.deepcopy(lines),
+          value = table.concat(lines, "\n"),
+          regtype = regtype,
+        })
+      end,
+      ["*"] = function(lines, regtype)
+        table.insert(clipboard.copies, {
+          register = "*",
+          lines = vim.deepcopy(lines),
+          value = table.concat(lines, "\n"),
+          regtype = regtype,
+        })
+      end,
+    },
+    paste = {
+      ["+"] = function()
+        return { clipboard.fake_paste }, "v"
+      end,
+      ["*"] = function()
+        return { clipboard.fake_paste }, "v"
+      end,
+    },
+    cache_enabled = 0,
+  }
+
+  vim.fn.has = function(feature)
+    if feature == "clipboard" then
+      return clipboard.provider_available and 1 or 0
+    end
+    return original_has(feature)
+  end
+
+  vim.fn.getreg = function(register, ...)
+    if register == "+" or register == "*" then
+      table.insert(clipboard.reads, {
+        register = register,
+        fake = true,
+      })
+      return clipboard.fake_paste
+    end
+    return original_getreg(register, ...)
+  end
+
+  vim.fn.setreg = function(register, value, options)
+    local failure = clipboard.failures[register]
+    local result
+    if failure == "error" then
+      table.insert(clipboard.calls, {
+        register = register,
+        value = value,
+        options = options,
+        result = "error",
+      })
+      error("isolated clipboard failure for register " .. tostring(register))
+    elseif failure ~= nil then
+      result = type(failure) == "number" and failure or 1
+    elseif register == "+" or register == "*" then
+      if not clipboard.provider_available then
+        result = 1
+      else
+        result = 0
+        table.insert(clipboard.copies, {
+          register = register,
+          value = value,
+          options = options,
+        })
+      end
+    else
+      result = original_setreg(register, value, options)
+    end
+    table.insert(clipboard.calls, {
+      register = register,
+      value = value,
+      options = options,
+      result = result,
+    })
+    return result
+  end
+end
+
+install_clipboard_isolation()
+
+function M.clipboard_reset()
+  clipboard.provider_available = true
+  clipboard.failures = {}
+  clipboard.copies = {}
+  clipboard.calls = {}
+  clipboard.reads = {}
+end
+
+function M.clipboard_set_provider(available)
+  clipboard.provider_available = available ~= false
+end
+
+function M.clipboard_fail_registers(failures)
+  clipboard.failures = vim.deepcopy(failures or {})
+end
+
+function M.clipboard_copies()
+  return vim.deepcopy(clipboard.copies)
+end
+
+function M.clipboard_calls()
+  return vim.deepcopy(clipboard.calls)
+end
+
+function M.clipboard_reads()
+  return vim.deepcopy(clipboard.reads)
+end
+
 function M.test(name, fn)
   table.insert(tests, { name = name, fn = fn })
 end
@@ -264,6 +393,7 @@ function M.reset_editor()
   end
   vim.o.columns = original_columns
   vim.o.lines = original_lines
+  M.clipboard_reset()
 end
 
 function M.run()

@@ -271,7 +271,6 @@ test("Actions copies worker workflow explicitly for manual submission to existin
   state.worker_workflow = workflow
   local ws = h.open_workspace(services, "/tmp/herdr-demo")
   local workspace = require("herdrctl.ui.workspace")
-  vim.fn.setreg("+", "sentinel-plus", "c")
   vim.fn.setreg('"', "sentinel-quote", "c")
 
   local menu = open_root(ws)
@@ -290,18 +289,24 @@ test("Actions copies worker workflow explicitly for manual submission to existin
   local wf_calls = fixtures.calls_for(calls, "projects", "worker_workflow")
   h.assert_equals(#wf_calls, 1)
   h.assert_equals(wf_calls[1].input, { project_id = "p-demo" })
-  h.assert_equals(vim.fn.getreg('"'), workflow)
-  h.assert_true(vim.fn.getreg("+") == workflow or vim.fn.getreg("*") == workflow,
-    "workflow copied to clipboard")
-  h.assert_contains(workspace.get_state().status.message, "Worker workflow copied")
+  local copies = h.clipboard_copies()
+  h.assert_equals(#copies, 1)
+  h.assert_equals(copies[1].register, "+")
+  h.assert_equals(copies[1].value, workflow)
+  h.assert_equals(copies[1].options, "c")
+  h.assert_equals(vim.fn.getreg('"'), "sentinel-quote",
+    "clipboard copy must preserve the unnamed register")
+  h.assert_equals(#h.clipboard_reads(), 0, "workflow copy must not read clipboard contents")
+  h.assert_contains(workspace.get_state().status.message, "Worker workflow copied to clipboard")
   h.assert_contains(h.transient_text(workspace.get_state()), "Worker workflow copied")
   h.assert_equals(fixtures.count_calls(calls, "projects", "launch_manager"), 0)
   h.assert_equals(fixtures.count_calls(calls, "sessions", "create"), 0)
   h.assert_equals(#workspace.get_state().terminals, 0,
     "workflow copy must not open or paste into a terminal automatically")
 
-  vim.fn.setreg("+", "keep-plus", "c")
   vim.fn.setreg('"', "keep-quote", "c")
+  local copies_before_error = #h.clipboard_copies()
+  local clipboard_calls_before_error = #h.clipboard_calls()
   state.errors["projects.worker_workflow"] = {
     kind = "unsupported_client",
     message = "This manager cannot accept workflow text automatically",
@@ -314,14 +319,19 @@ test("Actions copies worker workflow explicitly for manual submission to existin
     return current ~= nil and current.last_error ~= nil
       and current.last_error.kind == "unsupported_client"
   end, "workflow error shown")
-  h.assert_equals(vim.fn.getreg("+"), "keep-plus")
+  h.assert_equals(api.nvim_get_current_win(), ws.explorer_win, "focus restored after workflow error")
   h.assert_equals(vim.fn.getreg('"'), "keep-quote")
+  h.assert_equals(#h.clipboard_copies(), copies_before_error)
+  h.assert_equals(#h.clipboard_calls(), clipboard_calls_before_error)
+  h.assert_equals(#h.clipboard_reads(), 0)
   h.assert_contains(h.transient_text(workspace.get_state()), "Error [unsupported_client]:")
 
   state.errors["projects.worker_workflow"] = nil
   workspace.select_project(nil)
   h.wait_pending(60)
   local calls_before = fixtures.count_calls(calls, "projects", "worker_workflow")
+  local copies_before_disabled = #h.clipboard_copies()
+  local clipboard_calls_before_disabled = #h.clipboard_calls()
   open_root(ws)
   local workflow_item = nil
   for _, item in ipairs(ws.actions_menu.items) do
@@ -339,12 +349,17 @@ test("Actions copies worker workflow explicitly for manual submission to existin
     return current ~= nil and current.last_error ~= nil and current.last_error.kind == "no_project"
   end, "no-project workflow error")
   h.assert_equals(fixtures.count_calls(calls, "projects", "worker_workflow"), calls_before)
+  h.assert_equals(#h.clipboard_copies(), copies_before_disabled)
+  h.assert_equals(#h.clipboard_calls(), clipboard_calls_before_disabled)
+  h.assert_equals(#h.clipboard_reads(), 0)
 
   workspace.select_project("p-demo")
   h.wait_for(1200, function()
     local current = workspace.get_state()
     return current ~= nil and current.selected_project_id == "p-demo" and not current.loading.workers
   end, "demo selected again")
+  local copies_before_missing = #h.clipboard_copies()
+  local clipboard_calls_before_missing = #h.clipboard_calls()
   services.projects.worker_workflow = nil
   h.assert_true(workspace.copy_worker_workflow())
   h.wait_for(1000, function()
@@ -354,6 +369,155 @@ test("Actions copies worker workflow explicitly for manual submission to existin
   end, "missing worker_workflow service error")
   h.assert_contains(workspace.get_state().last_error.message, "worker_workflow")
   h.assert_contains(workspace.get_state().last_error.message, "does not implement")
+  h.assert_equals(#h.clipboard_copies(), copies_before_missing)
+  h.assert_equals(#h.clipboard_calls(), clipboard_calls_before_missing)
+  h.assert_equals(#h.clipboard_reads(), 0)
+end)
+
+test("worker workflow clipboard fallback and failure modes are reported accurately", function()
+  local services, state, calls = fixtures.make()
+  local workflow = "Worker workflow fallback line 1\nline 2: explicit paste"
+  state.worker_workflow = workflow
+  local ws = h.open_workspace(services, "/tmp/herdr-demo")
+  local workspace = require("herdrctl.ui.workspace")
+  local expected_calls = 0
+
+  local function register_calls()
+    local entries = {}
+    for _, call in ipairs(h.clipboard_calls()) do
+      if call.value == workflow then
+        table.insert(entries, call.register .. "=" .. tostring(call.result))
+      end
+    end
+    return entries
+  end
+
+  local function wait_status(kind, label)
+    h.wait_for(1500, function()
+      local current = workspace.get_state()
+      return current ~= nil
+        and fixtures.count_calls(calls, "projects", "worker_workflow") == expected_calls
+        and current.status.kind == kind
+    end, label)
+    return workspace.get_state()
+  end
+
+  -- Nonzero setreg returns fall back to the unnamed Vim register via keyboard flow.
+  h.clipboard_fail_registers({ ["+"] = 1, ["*"] = 1 })
+  vim.fn.setreg('"', "quote-a", "c")
+  local menu = open_root(ws)
+  press_j(9)
+  h.assert_equals(menu.items[menu.active].label, "Copy worker workflow")
+  expected_calls = expected_calls + 1
+  h.feed("<CR>")
+  local current = wait_status("warn", "nonzero clipboard copy falls back to Vim register")
+  h.assert_equals(ws.actions_menu, nil)
+  h.assert_equals(api.nvim_get_current_win(), ws.explorer_win,
+    "focus restored after Vim-register fallback")
+  h.assert_equals(vim.fn.getreg('"'), workflow)
+  h.assert_contains(current.status.message, "Clipboard unavailable")
+  h.assert_contains(current.status.message, "Vim register")
+  h.assert_contains(current.status.message, '<C-\\><C-n>""pi')
+  h.assert_contains(h.transient_text(current), "Warning: Clipboard unavailable")
+  h.assert_equals(register_calls(), { "+=1", "*=1", '"=0' })
+  h.assert_equals(#h.clipboard_copies(), 0)
+  h.assert_equals(#h.clipboard_reads(), 0)
+
+  -- A thrown setreg error is handled and the next clipboard register can succeed.
+  h.clipboard_reset()
+  h.clipboard_fail_registers({ ["+"] = "error" })
+  vim.fn.setreg('"', "quote-b", "c")
+  expected_calls = expected_calls + 1
+  h.assert_true(workspace.copy_worker_workflow())
+  current = wait_status("success", "secondary clipboard register succeeds")
+  h.assert_equals(vim.fn.getreg('"'), "quote-b",
+    "clipboard copy via * must preserve the unnamed register")
+  h.assert_contains(current.status.message, "Worker workflow copied to clipboard")
+  h.assert_equals(register_calls(), { "+=error", "*=0" })
+  local copies = h.clipboard_copies()
+  h.assert_equals(#copies, 1)
+  h.assert_equals(copies[1].register, "*")
+  h.assert_equals(copies[1].value, workflow)
+  h.assert_equals(copies[1].options, "c")
+  h.assert_equals(#h.clipboard_reads(), 0)
+
+  -- Missing provider skips system clipboard registers and falls back to Vim register.
+  h.clipboard_reset()
+  h.clipboard_set_provider(false)
+  vim.fn.setreg('"', "quote-c", "c")
+  expected_calls = expected_calls + 1
+  h.assert_true(workspace.copy_worker_workflow())
+  current = wait_status("warn", "missing provider falls back to Vim register")
+  h.assert_equals(vim.fn.getreg('"'), workflow)
+  h.assert_contains(current.status.message, "Clipboard unavailable")
+  h.assert_contains(current.status.message, "Vim register")
+  h.assert_contains(current.status.message, '<C-\\><C-n>""pi')
+  h.assert_equals(register_calls(), { '"=0' })
+  h.assert_equals(#h.clipboard_copies(), 0)
+  h.assert_equals(#h.clipboard_reads(), 0)
+
+  -- Total failure reports clipboard_failed without mutating the unnamed register.
+  h.clipboard_reset()
+  vim.fn.setreg('"', "quote-d", "c")
+  h.clipboard_fail_registers({ ["+"] = 1, ["*"] = 1, ['"'] = 1 })
+  expected_calls = expected_calls + 1
+  h.assert_true(workspace.copy_worker_workflow())
+  current = wait_status("error", "total clipboard failure reports clipboard_failed")
+  h.assert_equals(vim.fn.getreg('"'), "quote-d")
+  h.assert_contains(current.status.message, "clipboard_failed")
+  h.assert_equals(current.last_error.kind, "clipboard_failed")
+  h.assert_equals(current.last_error.context, "projects.worker_workflow")
+  h.assert_contains(h.transient_text(current), "Error [clipboard_failed]:")
+  h.assert_equals(register_calls(), { "+=1", "*=1", '"=1' })
+  h.assert_equals(#h.clipboard_copies(), 0)
+  h.assert_equals(#h.clipboard_reads(), 0)
+
+  -- Missing provider and failed Vim-register fallback also reports clipboard_failed.
+  h.clipboard_reset()
+  h.clipboard_set_provider(false)
+  vim.fn.setreg('"', "quote-e", "c")
+  h.clipboard_fail_registers({ ['"'] = 1 })
+  expected_calls = expected_calls + 1
+  h.assert_true(workspace.copy_worker_workflow())
+  current = wait_status("error", "missing provider and Vim-register failure")
+  h.assert_equals(vim.fn.getreg('"'), "quote-e")
+  h.assert_equals(current.last_error.kind, "clipboard_failed")
+  h.assert_equals(register_calls(), { '"=1' })
+  h.assert_equals(#h.clipboard_copies(), 0)
+  h.assert_equals(#h.clipboard_reads(), 0)
+  h.assert_equals(#workspace.get_state().terminals, 0)
+end)
+
+test("stale worker workflow responses are ignored across project switches", function()
+  local services, state, calls = fixtures.make()
+  local ws = h.open_workspace(services, "/tmp/herdr-demo")
+  local workspace = require("herdrctl.ui.workspace")
+  local pending
+  services.projects.worker_workflow = function(input, cb)
+    pending = { input = input, cb = cb }
+  end
+  vim.fn.setreg('"', "stale-quote", "c")
+  h.assert_true(workspace.copy_worker_workflow())
+  h.assert_true(pending ~= nil)
+  h.assert_equals(pending.input, { project_id = "p-demo" })
+  local clipboard_calls_before = #h.clipboard_calls()
+  workspace.select_project("p-other")
+  h.wait_for(1500, function()
+    local current = workspace.get_state()
+    return current ~= nil and current.selected_project_id == "p-other"
+      and not current.loading.workers
+  end, "switch project while workflow pending")
+  pending.cb(nil, { text = "stale workflow text" })
+  h.wait_pending(60)
+  local current = workspace.get_state()
+  h.assert_equals(current.selected_project_id, "p-other")
+  h.assert_equals(#h.clipboard_copies(), 0, "stale workflow must not copy")
+  h.assert_equals(#h.clipboard_calls(), clipboard_calls_before,
+    "stale workflow must not write registers")
+  h.assert_equals(#h.clipboard_reads(), 0)
+  h.assert_equals(vim.fn.getreg('"'), "stale-quote")
+  h.assert_equals(current.last_error, nil)
+  h.assert_equals(tostring(current.status.message):find("stale", 1, true), nil)
 end)
 
 test("Switch project and Switch machine submenus scope entries and select", function()

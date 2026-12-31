@@ -17,22 +17,28 @@ local function alive(ws)
   return state == ws and ws ~= nil and ws.open and api.nvim_tabpage_is_valid(ws.tabpage)
 end
 
+local function clipboard_provider_available()
+  local ok, available = pcall(vim.fn.has, "clipboard")
+  return ok and tonumber(available) == 1
+end
+
+local function set_register(register, text)
+  local ok, result = pcall(vim.fn.setreg, register, text, "c")
+  return ok and result == 0
+end
+
 local function copy_to_clipboard(text)
-  local copied = false
-  if pcall(vim.fn.setreg, "+", text, "c") then
-    local current = ""
-    pcall(function()
-      current = vim.fn.getreg("+")
-    end)
-    copied = current == text
+  if clipboard_provider_available() then
+    for _, register in ipairs({ "+", "*" }) do
+      if set_register(register, text) then
+        return "clipboard"
+      end
+    end
   end
-  if not copied and pcall(vim.fn.setreg, "*", text, "c") then
-    copied = true
+  if set_register('"', text) then
+    return "register"
   end
-  if pcall(vim.fn.setreg, '"', text, "c") then
-    copied = true
-  end
-  return copied
+  return "failed"
 end
 
 local function next_token(ws, key)
@@ -2338,14 +2344,24 @@ function M.copy_worker_workflow()
       }, "projects.worker_workflow")
       return
     end
-    if not copy_to_clipboard(text) then
+    local copied = copy_to_clipboard(text)
+    if copied == "failed" then
       M.report_error(ws, {
         kind = "clipboard_failed",
-        message = "Could not copy worker workflow to the clipboard",
+        message = "Could not copy worker workflow to the clipboard or a Vim register",
       }, "projects.worker_workflow")
       return
     end
-    set_status(ws, "success", "Worker workflow copied; paste it into an existing manager")
+    if copied == "register" then
+      set_status(
+        ws,
+        "warn",
+        "Clipboard unavailable; worker workflow copied to Vim register \". "
+          .. "In the manager terminal, press <C-\\><C-n>\"\"pi to paste"
+      )
+      return
+    end
+    set_status(ws, "success", "Worker workflow copied to clipboard; paste it into an existing manager")
   end)
   return true
 end

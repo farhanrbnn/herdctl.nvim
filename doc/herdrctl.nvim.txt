@@ -186,8 +186,12 @@ The workspace is one dedicated tabpage:
   including shells; existing tabs marked `(attached)`; empty list warns about
   offline/login state and why), Open shell, Status details, Help, and
   Copy worker workflow (disabled without a selected project; calls
-  projects.worker_workflow({ project_id }) and copies text to the clipboard
-  for explicit manual paste into an existing manager; never opens/messages
+  projects.worker_workflow({ project_id }) and copies text for explicit
+  manual paste into an existing manager after checking provider availability
+  and setreg result; clipboard success preserves the unnamed register and
+  never reads clipboard contents; missing/failed clipboard falls back to the
+  unnamed Vim register with a warning and terminal paste guidance
+  <C-\><C-n>""pi; all-fail reports clipboard_failed; never opens/messages
   terminals automatically; errors transient and in Status details).
 
 Example at 80 columns (sidebar 40, terminal area/tab bar 39):
@@ -518,13 +522,19 @@ Worker delegation workflow:
 - New manager launches receive the project-specific delegation workflow from
   the backend; reconnected managers are never auto-sent instructions.
 - Existing managers: Actions -> Copy worker workflow calls
-  `projects.worker_workflow({ project_id })`, copies returned `{ text }` to
-  the clipboard (+/system with */unnamed fallback), shows a transient
-  confirmation, and leaves manual paste/confirmation to the user. It never
-  opens, launches, or messages a terminal automatically. Entry is disabled
-  without a selected project; errors (including missing service
-  `backend_unavailable`) appear transiently and in Actions -> Status
-  details; focus returns to origin.
+  `projects.worker_workflow({ project_id })` and copies returned `{ text }`
+  for manual paste into an existing manager. It checks `has("clipboard")`
+  and the actual `setreg` return code (never reads clipboard contents):
+  clipboard success (`+`, then `*`) preserves the unnamed Vim register and
+  shows a transient confirmation. Missing provider or failed clipboard
+  writes fall back to the unnamed Vim register with a warning and actionable
+  terminal paste guidance (`<C-\><C-n>""pi` in the manager terminal); if
+  every write fails it reports `clipboard_failed`. It never opens, launches,
+  or messages a terminal automatically. Entry is disabled without a selected
+  project; errors (including missing service `backend_unavailable`) appear
+  transiently and in Actions -> Status details; focus returns to origin.
+  Stale responses from before a project/machine switch or refresh are
+  ignored.
 - Workflow guides authorized delegation: separate interactive persistent Herdr
   terminals via `hc run --bg --json --outlive-parent` with manager parent,
   correct machine/worktree, explicit agent argv; at most six active workers;
@@ -653,11 +663,14 @@ Common recovery:
   herdr.project=<id> --label herdr.role=worker`, do not relabel/replace live
   sessions. Worker launcher is not built in; live sessions for the selected
   machine remain attachable from Actions -> Attach session.
-- Copy worker workflow fails: select a project (entry disabled otherwise) and
-  ensure backend implements `projects.worker_workflow`; missing method reports
-  `backend_unavailable`. The action only copies text for manual paste into an
-  existing manager (never auto-sends); errors are transient and in Status
-  details.
+- Copy worker workflow fails: select a project (entry disabled otherwise)
+  and ensure backend implements `projects.worker_workflow`; missing method
+  reports `backend_unavailable`. If `has("clipboard")` is 0 or clipboard
+  writes fail, text goes to the unnamed Vim register with a warning; paste in
+  the manager terminal with `<C-\><C-n>""pi`. If every write fails, the error
+  is `clipboard_failed`. The action only copies text for manual paste into an
+  existing manager (never reads clipboard contents or auto-sends); errors are
+  transient and in Status details.
 - `storage_corrupt`: inspect/repair or move the named JSON file manually; it
   was not overwritten.
 - `invalid_output`/`hc_failed`/`timeout`: check installed hc version/flags
@@ -700,8 +713,9 @@ JSON-like Lua tables; callback can be passed without input where applicable.
     -- workers keep role="worker"; optional worker_role from
     -- herdr.worker-role (backend/frontend/qa) when available
   projects.worker_workflow({ project_id }, cb) -> { text }
-    -- project workflow text for manual copy to existing managers; errors
-    -- normalized; missing service -> backend_unavailable
+    -- project workflow text for manual copy to existing managers; frontend
+    -- never reads clipboard contents/auto-sends; errors normalized; missing
+    -- service -> backend_unavailable
   sessions.list({ machine_id? }, cb) -> { sessions }
   sessions.create({ machine_id?, cwd?, title? }, cb) -> session
   sessions.attach_info({ id }, cb) -> { session, attach }
@@ -756,8 +770,11 @@ normalized failures and interactive login Run guidance, missing service,
 stale-result guards across agent/project/machine/dialog changes, selected-ID
 validation/free-text rejection, Agent default omission, exact launch payload,
 reconnect and running-worker preservation, Actions worker-workflow explicit
-copy (keyboard flow, clipboard, manual/no auto-send, disabled without project,
-errors/missing service), sidebar role/agent/model/status with missing metadata
+copy (keyboard focus/flow; isolated fake clipboard preserving user clipboard;
+success preserving unnamed register; nonzero returns, thrown errors, missing
+provider, total failure `clipboard_failed`; no clipboard reads, manual/no
+auto-send, disabled without project, errors/missing service, stale responses),
+sidebar role/agent/model/status with missing metadata
 and `r` refresh, worker attachment by address, distinct tabs, reopening focus,
 detach-only close, project scoping/switching and reopen persistence, terminal
 tabs/detach/reopen, and health.

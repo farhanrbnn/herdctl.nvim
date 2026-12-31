@@ -326,12 +326,18 @@ Root entries:
 - **Status details** — opens the read-only Close-only details dialog.
 - **Help** — opens the key reference.
 - **Copy worker workflow** — requires a selected project (disabled otherwise).
-  Calls `projects.worker_workflow({ project_id })`, copies the returned workflow
-  text to the system clipboard (`+`, with `*`/unnamed fallback) and shows a
-  transient confirmation. It never opens a terminal, launches/messages a
-  manager, or pastes automatically: paste it manually into an existing manager
-  terminal. Backend errors (including a missing service) appear transiently and
-  in Actions → **Status details**; focus returns to the originating window.
+  Calls `projects.worker_workflow({ project_id })` and copies the returned
+  workflow text after checking clipboard provider availability and the actual
+  `setreg` return code. A working clipboard (`+`, then `*`) shows a success
+  toast and preserves the unnamed Vim register. If the provider is missing or
+  clipboard writes fail (nonzero return or error), it falls back to the
+  unnamed Vim register and warns with terminal paste guidance
+  (`<C-\><C-n>""pi` in the manager terminal); if every write fails it reports
+  `clipboard_failed`. Clipboard contents are never read. It never opens a
+  terminal, launches/messages a manager, or pastes automatically: paste it
+  manually into an existing manager terminal. Backend errors (including a
+  missing service) appear transiently and in Actions → **Status details**;
+  focus returns to the originating window.
 
 ### Sidebar keys (buffer-local)
 
@@ -839,12 +845,20 @@ Newly launched managers receive the project-specific delegation workflow from
 the backend automatically. Reconnected existing managers are never auto-sent
 new instructions. Instead, Actions (`p`) → **Copy worker workflow** calls
 `projects.worker_workflow({ project_id })` and copies the returned workflow
-text to the clipboard for explicit manual paste into an existing manager
-terminal. The action shows a transient confirmation, does not create or
-message terminals by itself, and errors remain in the transient message and
-Actions → **Status details**. It is disabled when no project is selected. If
-the backend service does not implement `worker_workflow`, the action reports
-`backend_unavailable`.
+text for explicit manual paste into an existing manager terminal. The action
+checks clipboard provider availability (`has("clipboard")`) and the actual
+`setreg` return code rather than trusting `pcall`; it never reads clipboard
+contents. On clipboard success (`+`, then `*`) it preserves the unnamed Vim
+register and shows a transient confirmation. When the clipboard provider is
+missing or clipboard writes return nonzero/fail, it falls back to the unnamed
+Vim register and shows a warning with actionable terminal paste guidance:
+press `<C-\><C-n>""pi` in the manager terminal to put that register into the
+terminal. If all writes fail, it reports `clipboard_failed`. The action never
+creates or messages terminals by itself (no auto-send), and errors remain in
+the transient message and Actions → **Status details**. It is disabled when
+no project is selected. If the backend service does not implement
+`worker_workflow`, the action reports `backend_unavailable`. Stale responses
+from before a project/machine switch or refresh are ignored.
 
 The workflow guides the manager to delegate only when the user authorizes it:
 one persistent process and dedicated safe Git worktree per role, separate
@@ -1030,7 +1044,7 @@ Common issues:
 | SSH project/manager/shell failures | Ensure the machine is listed and connected; run `hc machine login <label>` after a `needs_login` error; check `hc` version supports `--on` and JSON output. Errors show transiently near the terminal with `kind`, `message`, hint/run details and remain in Actions → **Status details** (plus any open dialog). |
 | Manager not found / duplicate manager concern | Ensure the manager terminal is live and labelled `herdr.project=<plugin registry project-id>` plus exact `herdr.role=manager` (and optional kind/agent labels). Discovery queries those exact labels: when returned label metadata is present/nonempty, both are verified and other project IDs/roles are skipped; compact rows with absent/empty labels from that filtered query are trusted. Finished terminals are ignored. `projects.workers` result `manager` is authoritative in the sidebar; compact manager sessions are a fallback. `projects.launch_manager` reconnects to a matching live manager; relaunch/refresh with `r`. Live sessions for the selected machine can always be attached directly from Actions → **Attach session**. |
 | Worker missing from Agents | Confirm the worker is live (not finished) and labelled `herdr.project=<project-id>` plus exact `herdr.role=worker` (and optional `herdr.worker-role=backend|frontend|qa`); project id is the generated id in `projects.json`, not the name. When returned label metadata is nonempty the backend verifies it and rejects conflicting project IDs/roles; compact rows with absent/empty labels from the filtered query are trusted, while sidebar records with conflicting explicit project IDs are discarded. The second agent line shows `status · role · agent [· model]` when available (missing metadata is omitted); see [Worker discovery and label limitations](#worker-discovery-and-label-limitations). Missing row means Herdr/hc is not returning a live terminal with the expected labels/address after `r`; verify with `hc ls --json --label herdr.project=<id> --label herdr.role=worker`, then press `r` or reselect the project. Do not relabel or replace live sessions; the plugin does not spawn workers itself. |
-| Copy worker workflow unavailable / failed | Ensure a project is selected (the Actions entry is disabled without one) and that the backend implements `projects.worker_workflow({ project_id })`; a missing method reports `backend_unavailable`. Errors stay transient and in Actions → **Status details**. The action only copies text for explicit manual paste into an existing manager; it never auto-sends into reconnected sessions. |
+| Copy worker workflow unavailable / failed | Ensure a project is selected (the Actions entry is disabled without one) and that the backend implements `projects.worker_workflow({ project_id })`; a missing method reports `backend_unavailable`. If `has("clipboard")` is 0 or clipboard writes fail, the workflow is placed in the unnamed Vim register with a warning; paste it in the manager terminal with `<C-\><C-n>""pi`. If every write fails, the error kind is `clipboard_failed`. Errors stay transient and in Actions → **Status details**. The action only copies text for explicit manual paste into an existing manager; it never reads clipboard contents or auto-sends into reconnected sessions. |
 | Status looks stale | The workspace does not poll; press `r` (refresh) or switch project/machine. Terminal exit updates the active tab status automatically. SSH login completions require retry/refresh. |
 | Terminal tab exited / attachment lost | The local `hc attach` client or command ended; Status details shows the active tab status (`exited` / `exit N`). Close with `x` and create a new shell (`t`), or reattach the persistent session from Actions → **Attach session**; the Herdr session itself is not killed by the plugin. |
 | Malformed JSON / `invalid_output`, `hc_failed`, `timeout` | Check `hc --help`/version and run the failing `hc` command manually; ensure the installed `hc` supports the flags/json used by backend services. Retry with `r`; errors never crash the workspace and full details stay in Actions → **Status details**. |
@@ -1066,7 +1080,7 @@ Contract:
 | `projects.add` | `{ name, path, machine_id }` | `project` record; validates/normalizes path (stored local path is normalized absolute preserving symlinks; realpath is used for duplicate detection, not storage), rejects duplicate name/path, persists atomically. |
 | `projects.launch_manager` | `{ project_id, agent_kind?, model? }` | `{ manager = session, launched = boolean, reconnected = boolean }`; reconnects if a live manager matches the exact project/role label query. |
 | `projects.workers` | `{ project_id }` | `{ workers = { session, ... }, manager? = session }`; live workers from `hc ls --json --label herdr.project=<id> --label herdr.role=worker` plus optional live manager. Present/nonempty returned labels must match exactly; compact rows with absent/empty labels from the filtered query are trusted. `manager` is authoritative for the sidebar manager row; compact manager sessions are a fallback. Workers keep `role = "worker"` and may include `worker_role` from `herdr.worker-role`; the sidebar second line shows `status · role · agent [· model]` using available metadata (missing values omitted). |
-| `projects.worker_workflow` | `{ project_id }` | `{ text = string }` project-specific delegation instructions for manual copying/submission to existing managers (fresh manager launches receive the workflow directly from the backend). Errors use normalized `cb(err, nil)`; missing method is `backend_unavailable`. Frontend copy action never auto-pastes or messages sessions. |
+| `projects.worker_workflow` | `{ project_id }` | `{ text = string }` project-specific delegation instructions for manual copying/submission to existing managers (fresh manager launches receive the workflow directly from the backend). Errors use normalized `cb(err, nil)`; missing method is `backend_unavailable`. Frontend copy action never reads clipboard contents, auto-pastes, or messages sessions. |
 | `sessions.list` | `{ machine_id? }` | `{ sessions = { session, ... } }`; live (non-finished) terminals normalized, optionally filtered by `machine_id` (parsed from address prefix when needed). Actions → **Attach session** calls this fresh for the selected machine and lists all roles, including unrelated shells. |
 | `sessions.create` | `{ machine_id?, cwd?, title? }` | `session` record for a new persistent shell terminal (labels `herdr.kind=shell`, `herdr.title=<title>`; uses `--on` for non-local). |
 | `sessions.attach_info` | `{ id }` | `{ session = session, attach = { argv, command, detach_key = "ctrl+\\", persistent = true, id } }` from `hc get`. |
@@ -1137,8 +1151,11 @@ kinds and interactive login Run guidance, missing service, stale-result
 guards across agent/project/machine/dialog changes, selected-ID validation and
 free-text rejection, Agent default omission, exact launch payload, reconnect
 and running-worker attachment preservation, Actions worker-workflow explicit
-copy (keyboard flow, clipboard, manual/no auto-send, disabled without project,
-backend errors/missing service), sidebar role/agent/model/status display with
+copy (keyboard focus/flow, isolated fake clipboard preserving user clipboard,
+success preserving unnamed register, nonzero returns, thrown errors, missing
+provider, total failure `clipboard_failed`, no clipboard reads, manual/no
+auto-send, disabled without project, backend errors/missing service, stale
+responses), sidebar role/agent/model/status display with
 missing metadata and `r` refresh, attachment by worker address with distinct
 tabs, reopening existing tabs, detach-only closing, project scoping/switching
 and reopen persistence, terminal tabs/detach/reopen, long names/resizing at

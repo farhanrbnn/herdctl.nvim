@@ -147,8 +147,10 @@ services (the check is read-only, does not run `hc`, and checks `PATH` only;
    the Actions menu (switch project/machine, attach a session, open a shell,
    copy worker workflow, status details, help); terminal input keys are
    untouched. For an existing manager, Actions → **Copy worker workflow**
-   copies project-specific delegation instructions to the clipboard for manual
-   paste; it never auto-sends into the manager.
+   copies project-specific delegation instructions for manual paste (system
+   clipboard, or unnamed Vim register with a warning and paste guidance when
+   the clipboard is unavailable); it never reads clipboard contents or
+   auto-sends into the manager.
 
 5. Close the workspace with `q` in the sidebar or `:HerdrClose`. You return
    to the editor tab, layout, and cursor state you had before. Closing tabs,
@@ -246,10 +248,15 @@ All workspace mappings are buffer-local and configurable through `opts.keys`.
 - **Worker terminals and delegation workflow:** new manager launches receive
   project-specific worker instructions from the backend; existing managers use
   Actions (`p`) → **Copy worker workflow**
-  (`projects.worker_workflow({project_id})`) to copy the text to the clipboard
-  for explicit manual paste, with errors in the transient message/Status
-  details and the item disabled without a selected project. The sidebar stays
-  project-scoped and shows each manager/worker row as
+  (`projects.worker_workflow({project_id})`) for explicit manual paste, with
+  errors in the transient message/Status details and the item disabled without
+  a selected project. Copy checks provider availability and the actual
+  `setreg` result, preserves the unnamed register on clipboard success, and
+  never reads clipboard contents. If the clipboard is unavailable or fails,
+  the workflow goes to the unnamed Vim register with a warning and terminal
+  paste guidance (`<C-\><C-n>""pi` in the manager terminal); if that fails too
+  it reports `clipboard_failed`. The sidebar stays project-scoped and shows
+  each manager/worker row as
   `status · role · agent [· model]` when available: role uses `worker_role` from
   `herdr.worker-role` (`backend`, `frontend`, `qa`, …) while discovery keeps
   `role = worker`; missing metadata is omitted cleanly. `r` refreshes roles and
