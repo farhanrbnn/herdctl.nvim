@@ -74,8 +74,24 @@ function M.status_label(raw_status)
 end
 
 local function first_nonempty(...)
-  for _, value in ipairs({ ... }) do
+  for index = 1, select("#", ...) do
+    local value = select(index, ...)
     if type(value) == "string" and value ~= "" then
+      return value
+    end
+  end
+  return nil
+end
+
+local function is_agent_kind_placeholder(value)
+  return value == "agent" or value == "worker" or value == "manager"
+    or value == "session" or value == "shell"
+end
+
+local function first_agent_kind(...)
+  for index = 1, select("#", ...) do
+    local value = select(index, ...)
+    if type(value) == "string" and value ~= "" and not is_agent_kind_placeholder(value) then
       return value
     end
   end
@@ -133,57 +149,46 @@ function M.agent(raw, index)
   local labels = labels_of(raw)
   local raw_id = raw.id or raw.agent_id or raw.worker_id or raw.address or raw.name or raw.agent_name
   local id = as_string(raw_id, "agent-" .. tostring(index or 1))
-  local role = as_string(raw.role or raw.agent_role or labels["herdr.role"], "")
+  local role = as_string(first_nonempty(raw.role, raw.agent_role, labels["herdr.role"]), "")
   if role == "" and (raw.is_manager == true or raw.manager == true) then
     role = "manager"
   end
-  local worker_role = as_string(raw.worker_role, "")
-  if worker_role == "" then
-    worker_role = as_string(raw.workerRole, "")
-  end
-  if worker_role == "" then
-    worker_role = as_string(labels["herdr.worker-role"], "")
-  end
-  if worker_role == "" then
-    worker_role = as_string(raw["herdr.worker-role"], "")
-  end
+  local worker_role = as_string(first_nonempty(
+    raw.worker_role,
+    raw.workerRole,
+    labels["herdr.worker-role"],
+    raw["herdr.worker-role"]
+  ), "")
   local name = as_string(raw.name or raw.agent_name or raw.label or raw.agent_id or id, id)
   if role == "manager" and type(raw.title) == "string" and raw.title ~= "" then
     name = raw.title
   end
-  local kind = "agent"
-  for _, candidate in ipairs({
+  local kind = first_nonempty(
     raw.agent_kind,
     raw.agent,
     raw.kind,
     raw.type,
     raw.agent_type,
     labels["herdr.agent"],
-    labels["agent"],
-  }) do
-    if type(candidate) == "string" and candidate ~= "" then
-      kind = candidate
-      break
-    end
-  end
-  local agent_kind = ""
-  for _, candidate in ipairs({
+    labels["agent"]
+  ) or "agent"
+  local agent_kind = first_agent_kind(
     raw.agent_kind,
     raw.agent,
     labels["herdr.agent"],
-    labels["agent"],
-  }) do
-    if type(candidate) == "string" and candidate ~= ""
-        and candidate ~= "agent" and candidate ~= "worker" and candidate ~= "manager" then
-      agent_kind = candidate
-      break
-    end
-  end
-  if agent_kind == "" and kind ~= "agent" and kind ~= "worker"
-      and kind ~= "manager" and kind ~= "session" and kind ~= "shell" then
+    labels["agent"]
+  ) or ""
+  if agent_kind == "" and not is_agent_kind_placeholder(kind) then
     agent_kind = kind
   end
-  local model_name = as_string(raw.model or raw.model_name or raw.model_id or raw.agent_model, "")
+  local model_name = as_string(first_nonempty(
+    raw.model,
+    raw.model_name,
+    raw.model_id,
+    raw.agent_model,
+    labels["herdr.model"],
+    raw["herdr.model"]
+  ), "")
   local status_raw = status_of(raw)
   local session_id = raw.address
   if type(session_id) ~= "string" or session_id == "" then
@@ -238,17 +243,14 @@ function M.agent_meta_parts(agent)
   if role ~= "" then
     table.insert(parts, role)
   end
-  local agent_kind = agent.agent_kind
-  if type(agent_kind) ~= "string" or agent_kind == "" then
-    agent_kind = agent.kind
-  end
-  if type(agent_kind) == "string" and agent_kind ~= ""
-      and agent_kind ~= "agent" and agent_kind ~= "worker"
-      and agent_kind ~= "manager" and agent_kind ~= "session" and agent_kind ~= "shell" then
+  local agent_kind = first_agent_kind(agent.agent_kind, agent.kind)
+  if agent_kind ~= nil and agent_kind ~= role then
     table.insert(parts, agent_kind)
   end
-  if type(agent.model) == "string" and agent.model ~= "" then
-    table.insert(parts, agent.model)
+  local labels = type(agent.labels) == "table" and agent.labels or {}
+  local model_name = first_nonempty(agent.model, labels["herdr.model"], agent["herdr.model"])
+  if model_name ~= nil then
+    table.insert(parts, model_name)
   end
   return parts
 end

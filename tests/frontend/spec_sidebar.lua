@@ -187,6 +187,130 @@ test("project rows show role, agent, model, and status with missing metadata and
   end
 end)
 
+test("agent metadata handles sparse raw fields, labels-only fields, missing values, and conflicts", function()
+  local raw_only = model.agent({ role = "worker", address = "t1", agent = "codex" }, 1)
+  h.assert_equals(raw_only.session_id, "t1")
+  h.assert_equals(raw_only.kind, "codex")
+  h.assert_equals(raw_only.agent_kind, "codex")
+  h.assert_equals(raw_only.model, "")
+  h.assert_equals(model.agent_meta_parts(raw_only), { "unknown", "worker", "codex" })
+  h.assert_equals(table.concat(model.agent_meta_parts(raw_only), " · "), "unknown · worker · codex")
+
+  local labels_only = model.agent({
+    labels = {
+      ["herdr.agent"] = "codex",
+      ["herdr.worker-role"] = "backend",
+    },
+  }, 2)
+  h.assert_equals(labels_only.role, "")
+  h.assert_equals(labels_only.worker_role, "backend")
+  h.assert_equals(labels_only.kind, "codex")
+  h.assert_equals(labels_only.agent_kind, "codex")
+  h.assert_equals(labels_only.model, "")
+  h.assert_equals(model.agent_meta_parts(labels_only), { "unknown", "backend", "codex" })
+
+  local labels_with_model = model.agent({
+    labels = {
+      ["herdr.agent"] = "opencode",
+      ["herdr.worker-role"] = "frontend",
+      ["herdr.model"] = "deepseek",
+    },
+  })
+  h.assert_equals(labels_with_model.model, "deepseek")
+  h.assert_equals(model.agent_meta_parts(labels_with_model),
+    { "unknown", "frontend", "opencode", "deepseek" })
+
+  local missing = model.agent({ kind = "worker", role = "worker", status = "idle" })
+  h.assert_equals(missing.agent_kind, "")
+  h.assert_equals(model.agent_meta_parts(missing), { "idle", "worker" })
+  h.assert_equals(model.agent_meta_parts(model.agent({}, 3)), { "unknown" })
+  h.assert_equals(model.agent_meta_parts(nil), { "unknown" })
+
+  local no_duplicate = model.agent({
+    role = "worker",
+    agent = "worker",
+    status = "working",
+    labels = { ["herdr.agent"] = "codex" },
+  })
+  h.assert_equals(no_duplicate.kind, "worker")
+  h.assert_equals(no_duplicate.agent_kind, "codex")
+  h.assert_equals(model.agent_meta_parts(no_duplicate), { "working", "worker", "codex" })
+
+  local conflict = model.agent({
+    role = "worker",
+    worker_role = "backend",
+    agent = "codex",
+    kind = "worker",
+    model = "raw-model",
+    labels = {
+      ["herdr.role"] = "qa",
+      ["herdr.worker-role"] = "frontend",
+      ["herdr.agent"] = "opencode",
+      ["herdr.model"] = "label-model",
+    },
+  })
+  h.assert_equals(conflict.role, "worker")
+  h.assert_equals(conflict.worker_role, "backend")
+  h.assert_equals(conflict.kind, "codex")
+  h.assert_equals(conflict.agent_kind, "codex")
+  h.assert_equals(conflict.model, "raw-model")
+  h.assert_equals(model.agent_meta_parts(conflict), { "unknown", "backend", "codex", "raw-model" })
+
+  local explicit = model.agent({
+    role = "worker",
+    worker_role = "",
+    agent_kind = "custom-kind",
+    agent = "codex",
+    model = "",
+    labels = { ["herdr.agent"] = "opencode", ["herdr.model"] = "label-model" },
+  })
+  h.assert_equals(explicit.kind, "custom-kind")
+  h.assert_equals(explicit.agent_kind, "custom-kind")
+  h.assert_equals(explicit.model, "label-model")
+  h.assert_equals(model.agent_meta_parts(explicit),
+    { "unknown", "worker", "custom-kind", "label-model" })
+
+  local same_role = model.agent({
+    role = "worker",
+    worker_role = "codex",
+    agent = "codex",
+  })
+  h.assert_equals(model.agent_meta_parts(same_role), { "unknown", "codex" })
+
+  local services, state = fixtures.make()
+  state.workers = {
+    {
+      id = "t-raw-only",
+      address = "t-raw-only",
+      name = "raw-only",
+      title = "raw-only",
+      role = "worker",
+      agent = "codex",
+      status = "working",
+      project_id = "p-demo",
+      machine_id = "local",
+    },
+    {
+      id = "t-labels-only",
+      address = "t-labels-only",
+      name = "labels-only",
+      title = "labels-only",
+      status = "idle",
+      project_id = "p-demo",
+      machine_id = "local",
+      labels = {
+        ["herdr.agent"] = "codex",
+        ["herdr.worker-role"] = "backend",
+        ["herdr.model"] = "gpt-5-label",
+      },
+    },
+  }
+  local ws = h.open_workspace(services, "/tmp/herdr-demo")
+  local text = h.explorer_text(ws)
+  h.assert_contains(text, "  raw-only\n  working · worker · codex")
+  h.assert_contains(text, "  labels-only\n  idle · backend · codex · gpt-5-label")
+end)
+
 test("worker attachments use addresses, distinct tabs, reopen focus, detach only, and persist", function()
   local services, state, calls = fixtures.make()
   state.workers[1].id = "w-backend-1"
