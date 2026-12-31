@@ -292,15 +292,40 @@ local function fail_with_meta(err, meta)
   return E.copy(err, meta)
 end
 
-local function run_local_argv(argv, timeout_ms, cb)
+local function run_local_argv(argv, timeout_ms, max_output_bytes, cb)
+  if type(max_output_bytes) ~= "number" or max_output_bytes <= 0 then
+    max_output_bytes = Models.DEFAULT_MAX_OUTPUT_BYTES
+  end
   local done = false
-  local timed_out = false
   local proc
   local timer
+  local proc_terminated = false
+  local stdout_chunks = {}
+  local stderr_chunks = {}
+  local total_bytes = 0
+
   local timeout_error = E.new("timeout", string.format("Model listing timed out after %s ms.", tostring(timeout_ms)), {
     hint = "The coding-agent model listing command did not finish in time; retry or check the agent installation.",
     timeout_ms = timeout_ms,
   })
+  local output_error = E.new("output_too_large", string.format("Model listing exceeded the %d byte output limit.", max_output_bytes), {
+    max_output_bytes = max_output_bytes,
+  })
+
+  local function stop_process()
+    if proc_terminated or not proc then
+      return
+    end
+    proc_terminated = true
+    if proc and proc.kill then
+      pcall(proc.kill, proc, "sigterm")
+    end
+    vim.defer_fn(function()
+      if proc and proc.kill then
+        pcall(proc.kill, proc, "sigkill")
+      end
+    end, 100)
+  end
 
   local function finish(err, result)
     if done then
@@ -317,7 +342,31 @@ local function run_local_argv(argv, timeout_ms, cb)
     end)
   end
 
-  local system_opts = { text = true, stdin = "" }
+  local function collect(chunks)
+    return function(_err, data)
+      if done then
+        return
+      end
+      if type(data) ~= "string" or data == "" then
+        return
+      end
+      local next_total = total_bytes + #data
+      if next_total > max_output_bytes then
+        stop_process()
+        finish(output_error, nil)
+        return
+      end
+      total_bytes = next_total
+      chunks[#chunks + 1] = data
+    end
+  end
+
+  local system_opts = {
+    text = true,
+    stdin = "",
+    stdout = collect(stdout_chunks),
+    stderr = collect(stderr_chunks),
+  }
   local env = {}
   if type(config.env) == "table" then
     for k, v in pairs(config.env) do
@@ -329,16 +378,15 @@ local function run_local_argv(argv, timeout_ms, cb)
   end
 
   local ok, spawn = pcall(vim.system, argv, system_opts, function(out)
-    if timed_out then
-      finish(timeout_error, nil)
+    if done then
       return
     end
     out = out or {}
     finish(nil, {
       code = out.code or 0,
       signal = out.signal,
-      stdout = out.stdout or "",
-      stderr = out.stderr or "",
+      stdout = table.concat(stdout_chunks),
+      stderr = table.concat(stderr_chunks),
     })
   end)
   if not ok then
@@ -358,23 +406,8 @@ local function run_local_argv(argv, timeout_ms, cb)
         if done then
           return
         end
-        timed_out = true
-        if proc and proc.kill then
-          pcall(proc.kill, proc, "sigterm")
-        end
-        vim.defer_fn(function()
-          if done then
-            return
-          end
-          if proc and proc.kill then
-            pcall(proc.kill, proc, "sigkill")
-          end
-          vim.defer_fn(function()
-            if not done then
-              finish(timeout_error, nil)
-            end
-          end, 100)
-        end, 100)
+        stop_process()
+        finish(timeout_error, nil)
       end))
     end
   end
@@ -415,7 +448,7 @@ local function list_models_local(candidate, source, input, finish, machine_id)
   local timeout_ms = timeout_ms_for_models(input)
   local max_output = max_output_bytes_for_models(input)
   local max_models = max_models_for_models(input)
-  run_local_argv(argv, timeout_ms, function(err, out)
+  run_local_argv(argv, timeout_ms, max_output, function(err, out)
     if err then
       return finish(fail_with_meta(err, meta), nil)
     end
