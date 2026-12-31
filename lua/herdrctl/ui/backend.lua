@@ -7,6 +7,9 @@ local MODULES = {
   projects = "herdrctl.services.projects",
   agents = "herdrctl.services.agents",
   sessions = "herdrctl.services.sessions",
+  inbox = "herdrctl.services.inbox",
+  dashboard = "herdrctl.services.dashboard",
+  pulls = "herdrctl.services.pulls",
 }
 
 M.MODULES = MODULES

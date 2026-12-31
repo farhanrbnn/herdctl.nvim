@@ -265,6 +265,82 @@ test("Actions root entries open dialogs, shell, status details, and help", funct
   h.assert_equals(api.nvim_get_current_win(), ws.explorer_win)
 end)
 
+test("Project management entries fall back to Actions at narrow widths and disable without a project", function()
+  local services = fixtures.make()
+  local ws = h.open_workspace(services, "/tmp/herdr-demo")
+  local workspace = require("herdrctl.ui.workspace")
+  local tabbar = require("herdrctl.ui.tabbar")
+  h.wait_for(1000, function()
+    return ws.inbox ~= nil and ws.inbox.loaded == true
+  end, "inbox summary loads")
+  h.assert_true(tabbar.entry_span(ws, "inbox") ~= nil)
+  h.assert_true(tabbar.entry_span(ws, "dashboard") ~= nil)
+  h.assert_true(tabbar.entry_span(ws, "pulls") ~= nil)
+
+  vim.o.columns = 60
+  vim.cmd("wincmd =")
+  api.nvim_exec_autocmds("VimResized", {})
+  h.wait_for(1000, function()
+    return tabbar.entry_span(ws, "inbox") == nil
+  end, "top entries hide at narrow width")
+  h.assert_true(tabbar.entry_span(ws, "dashboard") == nil)
+  h.assert_true(tabbar.entry_span(ws, "pulls") == nil)
+  h.assert_contains(ws.tabbar_line, "Actions")
+  local actions_span = tabbar.actions_span(ws)
+  h.assert_true(actions_span ~= nil)
+  h.assert_equals(actions_span.finish_col, #ws.tabbar_line)
+
+  local menu = open_root(ws)
+  local labels = {}
+  for _, item in ipairs(menu.items) do
+    labels[item.label] = item
+  end
+  h.assert_true(labels["Inbox 0/0"] ~= nil and labels["Inbox 0/0"].disabled ~= true)
+  h.assert_true(labels["Dashboard"] ~= nil and labels["Dashboard"].disabled ~= true)
+  h.assert_true(labels["PRs"] ~= nil and labels["PRs"].disabled ~= true)
+  h.feed("<Esc>")
+  wait_menu_closed(ws)
+
+  workspace.select_project(nil)
+  h.wait_pending(60)
+  menu = open_root(ws)
+  labels = {}
+  for _, item in ipairs(menu.items) do
+    labels[item.label] = item
+  end
+  h.assert_true(labels["Inbox"] ~= nil and labels["Inbox"].disabled == true)
+  h.assert_true(labels["Dashboard"] ~= nil and labels["Dashboard"].disabled == true)
+  h.assert_true(labels["PRs"] ~= nil and labels["PRs"].disabled == true)
+  h.feed("<Esc>")
+  wait_menu_closed(ws)
+
+  vim.o.columns = 120
+  vim.cmd("wincmd =")
+  api.nvim_exec_autocmds("VimResized", {})
+  workspace.select_project("p-demo")
+  h.wait_for(1200, function()
+    return ws.selected_project_id == "p-demo" and not ws.loading.workers
+      and ws.inbox ~= nil and ws.inbox.loaded == true
+  end, "demo selected for Actions fallback")
+  menu = open_root(ws)
+  local inbox_index = nil
+  for index, item in ipairs(menu.items) do
+    if item.label:find("Inbox", 1, true) then
+      inbox_index = index
+      break
+    end
+  end
+  h.assert_true(inbox_index ~= nil)
+  menu.active = inbox_index
+  h.feed("<CR>")
+  h.wait_for(1500, function()
+    return ws.dialog ~= nil and ws.dialog.feature == "inbox"
+  end, "Actions fallback opens Inbox")
+  h.assert_equals(ws.actions_menu, nil)
+  ws.dialog:close()
+  h.wait_for(500, function() return ws.dialog == nil end, "inbox dialog closes")
+end)
+
 test("Actions copies worker workflow explicitly for manual submission to existing managers", function()
   local services, state, calls = fixtures.make()
   local workflow = "Worker workflow line 1\nline 2: manual paste into an existing manager"

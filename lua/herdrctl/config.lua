@@ -7,6 +7,7 @@ M.defaults = {
   notify_errors = true,
   auto_insert_terminal = true,
   transient_timeout_ms = 4000,
+  inbox_refresh_ms = 30000,
   services = nil,
   keys = {
     explorer = {

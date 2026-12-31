@@ -781,4 +781,530 @@ function M.model_error_state(err)
   return "error"
 end
 
+local function text_value(value)
+  if value == nil then
+    return ""
+  end
+  if type(value) == "string" then
+    return value
+  end
+  if type(value) == "number" or type(value) == "boolean" then
+    return tostring(value)
+  end
+  return ""
+end
+
+local function trimmed(value)
+  return (text_value(value):gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+function M.wrap_text(text, width, prefix)
+  prefix = prefix or ""
+  width = math.max(1, tonumber(width) or 1)
+  local available = math.max(1, width - M.display_width(prefix))
+  local out = {}
+  local function flush(line)
+    table.insert(out, prefix .. line)
+  end
+  for _, raw_line in ipairs(vim.split(text_value(text), "\n", { plain = true })) do
+    if raw_line == "" then
+      flush("")
+    else
+      local current = ""
+      for word in raw_line:gmatch("%S+") do
+        local pieces = { word }
+        if M.display_width(word) > available then
+          pieces = {}
+          local part = ""
+          local chars = vim.fn.strchars(word)
+          for index = 1, chars do
+            local char = vim.fn.strcharpart(word, index - 1, 1)
+            if part ~= "" and M.display_width(part .. char) > available then
+              table.insert(pieces, part)
+              part = char
+            else
+              part = part .. char
+            end
+          end
+          if part ~= "" then
+            table.insert(pieces, part)
+          end
+        end
+        for _, piece in ipairs(pieces) do
+          if current == "" then
+            current = piece
+          elseif M.display_width(current .. " " .. piece) <= available then
+            current = current .. " " .. piece
+          else
+            flush(current)
+            current = piece
+          end
+        end
+      end
+      flush(current)
+    end
+  end
+  if #out == 0 then
+    table.insert(out, prefix)
+  end
+  return out
+end
+
+function M.inbox_message(raw, index)
+  if type(raw) ~= "table" then
+    raw = {}
+  end
+  local decision = raw.decision
+  if type(decision) ~= "string" or decision == "" then
+    decision = nil
+  end
+  local kind = trimmed(raw.kind or raw.type)
+  if kind == "" then
+    kind = "message"
+  end
+  local priority = trimmed(raw.priority or raw.severity or raw.level)
+  local priority_lower = priority:lower()
+  local revision = raw.revision_token or raw.revisionToken or raw.revision or ""
+  return {
+    raw = raw,
+    index = index,
+    id = text_value(raw.id or raw.message_id or raw.messageId),
+    planId = text_value(raw.planId or raw.plan_id or raw.plan),
+    kind = kind,
+    title = text_value(raw.title or raw.name or raw.subject) ~= "" and text_value(raw.title or raw.name or raw.subject) or "(untitled)",
+    priority = priority,
+    priority_lower = priority_lower,
+    createdAt = text_value(raw.createdAt or raw.created_at),
+    managerTerminal = text_value(raw.managerTerminal or raw.manager_terminal or raw.manager),
+    unread = raw.unread == true,
+    stale = raw.stale == true,
+    decision = decision,
+    revision_token = text_value(revision),
+    body = text_value(raw.body or raw.content or raw.text),
+    urgent = priority_lower == "urgent" or priority_lower == "critical" or priority_lower == "high",
+    is_plan = kind:lower() == "plan",
+  }
+end
+
+function M.inbox_summary(result)
+  local raw = type(result) == "table" and result or {}
+  local raw_messages = raw.messages
+  if type(raw_messages) ~= "table" then
+    raw_messages = {}
+  end
+  local messages = {}
+  for index, entry in ipairs(raw_messages) do
+    table.insert(messages, M.inbox_message(entry, index))
+  end
+  local unread = tonumber(raw.unread_count)
+  if unread == nil then
+    unread = 0
+  end
+  local urgent = tonumber(raw.urgent_count)
+  if urgent == nil then
+    urgent = 0
+  end
+  return {
+    messages = messages,
+    unread_count = math.max(0, unread),
+    urgent_count = math.max(0, urgent),
+  }
+end
+
+function M.inbox_actions(message)
+  if type(message) ~= "table" then
+    return {}
+  end
+  if message.stale == true or (type(message.decision) == "string" and message.decision ~= "") then
+    return {}
+  end
+  if text_value(message.id) == "" or text_value(message.managerTerminal) == ""
+      or text_value(message.revision_token) == "" then
+    return {}
+  end
+  local kind = text_value(message.kind):lower()
+  if kind == "plan" then
+    return { "approve", "revise", "reject" }
+  end
+  return { "reply" }
+end
+
+function M.inbox_wire_text(message, action, note)
+  local text = string.format(
+    "[HERDR INBOX ACTION] message=%s plan=%s action=%s",
+    text_value(message and message.id),
+    text_value(message and message.planId),
+    text_value(action)
+  )
+  local clean_note = trimmed(note)
+  if clean_note ~= "" then
+    text = text .. "\nTech Lead note: " .. clean_note
+  end
+  return text
+end
+
+function M.inbox_summary_label(summary, project_id)
+  if type(summary) ~= "table" then
+    return "Inbox ?"
+  end
+  if tostring(summary.project_id or "") ~= tostring(project_id or "") then
+    return "Inbox ?"
+  end
+  if summary.error then
+    return "Inbox ?"
+  end
+  if summary.loading and not summary.loaded then
+    return "Inbox ..."
+  end
+  if not summary.loaded then
+    return "Inbox ?"
+  end
+  return string.format(
+    "Inbox %d/%d",
+    math.max(0, tonumber(summary.unread_count) or 0),
+    math.max(0, tonumber(summary.urgent_count) or 0)
+  )
+end
+
+function M.dashboard_result(raw)
+  local result = type(raw) == "table" and raw or {}
+  local state = "unknown"
+  if result.available == false then
+    state = "unavailable"
+  elseif result.available == true and type(result.workers) == "table" then
+    state = "ready"
+  end
+  local manager = nil
+  if type(result.manager) == "table" then
+    manager = M.agent(result.manager)
+    if manager.role == "" then
+      manager.role = "manager"
+    end
+    manager.is_manager = true
+  end
+  local workers = {}
+  if type(result.workers) == "table" then
+    for index, entry in ipairs(result.workers) do
+      local worker = M.agent(entry, index)
+      if worker.role == "" or worker.is_manager then
+        worker.role = "worker"
+      end
+      worker.is_manager = false
+      table.insert(workers, worker)
+    end
+  end
+  local counts = type(result.counts) == "table" and result.counts or {}
+  local total = tonumber(counts.total)
+  if total == nil then
+    total = #workers
+  end
+  local approval_workers = {}
+  for _, worker in ipairs(workers) do
+    if worker.status == "needs approval" then
+      table.insert(approval_workers, worker)
+    end
+  end
+  local needs_approval = tonumber(counts.needs_approval)
+  if needs_approval == nil then
+    needs_approval = #approval_workers
+  end
+  local roles = {}
+  local role_counts = {}
+  local models = {}
+  local model_counts = {}
+  for _, worker in ipairs(workers) do
+    local role = M.agent_role_label(worker)
+    if role == "" then
+      role = "worker"
+    end
+    if role_counts[role] == nil then
+      role_counts[role] = 0
+      table.insert(roles, { name = role, count = 0 })
+    end
+    role_counts[role] = role_counts[role] + 1
+    for _, item in ipairs(roles) do
+      if item.name == role then
+        item.count = role_counts[role]
+        break
+      end
+    end
+    local model = text_value(worker.model)
+    if model ~= "" then
+      if model_counts[model] == nil then
+        model_counts[model] = 0
+        table.insert(models, { name = model, count = 0 })
+      end
+      model_counts[model] = model_counts[model] + 1
+      for _, item in ipairs(models) do
+        if item.name == model then
+          item.count = model_counts[model]
+          break
+        end
+      end
+    end
+  end
+  local reason = ""
+  for _, key in ipairs({ "reason", "message", "why", "offline_reason" }) do
+    if type(result[key]) == "string" and result[key] ~= "" then
+      reason = result[key]
+      break
+    end
+  end
+  return {
+    raw = result,
+    state = state,
+    manager = manager,
+    workers = workers,
+    roles = roles,
+    models = models,
+    total = total,
+    needs_approval = needs_approval,
+    approval_workers = approval_workers,
+    reason = reason,
+  }
+end
+
+local function marker_attrs(attrs)
+  local values = {}
+  for key, value in tostring(attrs or ""):gmatch("([%w_%-]+)%s*=%s*([^%s]+)") do
+    value = value:gsub('^["\']', ""):gsub('["\']$', ""):gsub("[%*`]+$", "")
+    values[key:lower()] = value
+  end
+  return values
+end
+
+local function herdr_pr_comment_marker(text)
+  local attrs = text:match("<!%-%-%s*[Hh][Ee][Rr][Dd][Rr]%-[Pp][Rr]%s+([^>]-)%s*%-%->")
+  if not attrs then
+    return nil, nil
+  end
+  local values = marker_attrs(attrs)
+  local worker = values.worker or values["worker-role"] or values.role
+  local assignment = values.assignment or values["assignment-id"]
+  if worker ~= nil then
+    worker = trimmed(worker)
+    if worker == "" then
+      worker = nil
+    end
+  end
+  if assignment ~= nil then
+    assignment = trimmed(assignment)
+    if assignment == "" then
+      assignment = nil
+    end
+  end
+  local project = values.project
+  if project ~= nil then
+    project = trimmed(project)
+    if project == "" then
+      project = nil
+    end
+  end
+  return worker, assignment, project
+end
+
+local function herdr_pr_json_marker(text)
+  local lower = text:lower()
+  local start = lower:find("herdr_pr", 1, true)
+  if not start then
+    return nil, nil
+  end
+  local rest = text:sub(start + 8)
+  local brace = rest:find("{", 1, true)
+  if not brace then
+    return nil, nil
+  end
+  local depth = 0
+  local in_string = false
+  local escape = false
+  local finish = nil
+  for index = brace, #rest do
+    local char = rest:sub(index, index)
+    if in_string then
+      if escape then
+        escape = false
+      elseif char == "\\" then
+        escape = true
+      elseif char == '"' then
+        in_string = false
+      end
+    elseif char == '"' then
+      in_string = true
+    elseif char == "{" then
+      depth = depth + 1
+    elseif char == "}" then
+      depth = depth - 1
+      if depth == 0 then
+        finish = index
+        break
+      end
+    end
+  end
+  if not finish then
+    return nil, nil
+  end
+  local ok, decoded = pcall(vim.json.decode, rest:sub(brace, finish))
+  if not ok or type(decoded) ~= "table" then
+    return nil, nil
+  end
+  local worker = decoded.worker or decoded.worker_role or decoded.workerRole or decoded.role
+  if type(worker) == "table" then
+    worker = worker.name or worker.id or worker.role
+  end
+  local assignment = decoded.assignment or decoded.assignment_id or decoded.assignmentId or decoded.id
+  if worker ~= nil then
+    worker = trimmed(tostring(worker))
+    if worker == "" then
+      worker = nil
+    end
+  end
+  if assignment ~= nil then
+    assignment = trimmed(tostring(assignment))
+    if assignment == "" then
+      assignment = nil
+    end
+  end
+  local project = decoded.project or decoded.project_id or decoded.projectId
+  if project ~= nil then
+    project = trimmed(tostring(project))
+    if project == "" then
+      project = nil
+    end
+  end
+  return worker, assignment, project
+end
+
+local function pull_markers(text)
+  text = text_value(text)
+  if text == "" then
+    return nil, nil
+  end
+  local worker = text:match("[Hh]erdr[%- ]?[Ww]orker%s*[:=]%s*([^%c]+)")
+    or text:match("[Hh]erdr[%- ]?[Ww]orker[%- ]?[Rr]ole%s*[:=]%s*([%w_-]+)")
+    or text:match("herdr%.worker%-role%s*[=:]%s*([%w_-]+)")
+  local assignment = text:match("herdr%.assignment%s*[=:]%s*([^%s,;]+)")
+    or text:match("[Hh]erdr[%- ]?[Aa]ssignment%s*[:=]%s*([^%s,;]+)")
+  if worker then
+    worker = trimmed(worker):gsub("[%*`]+$", "")
+  end
+  if assignment then
+    assignment = trimmed(assignment):gsub("[%*`]+$", "")
+  end
+  local comment_worker, comment_assignment, comment_project = herdr_pr_comment_marker(text)
+  local json_worker, json_assignment, json_project = herdr_pr_json_marker(text)
+  if worker == nil then
+    worker = comment_worker or json_worker
+  end
+  if assignment == nil then
+    assignment = comment_assignment or json_assignment
+  end
+  local project = comment_project or json_project
+  return worker, assignment, project
+end
+
+function M.pull(raw, index, project_id)
+  if type(raw) ~= "table" then
+    raw = {}
+  end
+  local body = text_value(raw.body or raw.description)
+  local head = text_value(raw.headRefName or raw.head_ref or raw.head)
+  local base = text_value(raw.baseRefName or raw.base_ref or raw.base)
+  local title = text_value(raw.title or raw.name)
+  if title == "" then
+    title = "(untitled)"
+  end
+  local worker = raw.worker
+  if type(worker) == "table" then
+    worker = text_value(worker.name or worker.id or worker.role)
+  end
+  if worker == false then
+    worker = nil
+  elseif worker == true then
+    worker = "worker"
+  else
+    worker = trimmed(worker)
+    if worker == "" then
+      worker = nil
+    end
+  end
+  local assignment = trimmed(raw.assignment)
+  local marker_body_w, marker_body_a, marker_body_p = pull_markers(body)
+  local marker_head_w, marker_head_a, marker_head_p = pull_markers(head)
+  local marker_title_w, marker_title_a, marker_title_p = pull_markers(title)
+  local marker_project = marker_body_p or marker_head_p or marker_title_p
+  local marker_mismatch = project_id ~= nil and marker_project ~= nil
+    and tostring(marker_project) ~= tostring(project_id)
+  if not marker_mismatch then
+    if worker == nil then
+      worker = marker_body_w or marker_head_w or marker_title_w
+    end
+    if assignment == "" then
+      assignment = marker_body_a or marker_head_a or marker_title_a or ""
+    end
+  end
+  if worker == nil and assignment ~= "" then
+    worker = "worker"
+  end
+  local checks = {}
+  if type(raw.checks) == "table" then
+    for check_index, check in ipairs(raw.checks) do
+      if type(check) == "table" then
+        table.insert(checks, {
+          name = trimmed(check.name or check.context or check.title or ("check-" .. tostring(check_index))),
+          status = trimmed(check.status or check.state),
+          conclusion = trimmed(check.conclusion or check.result),
+        })
+      elseif type(check) == "string" and check ~= "" then
+        table.insert(checks, { name = check, status = "", conclusion = "" })
+      end
+    end
+  end
+  local number = tonumber(raw.number or raw.id)
+  if number == nil then
+    number = raw.number or raw.id or index or 0
+  end
+  local author = raw.author
+  if type(author) == "table" then
+    author = text_value(author.login or author.name or author.string)
+  else
+    author = trimmed(author)
+  end
+  local is_draft = raw.isDraft == true or raw.is_draft == true or raw.draft == true
+  local review = trimmed(raw.reviewDecision or raw.review_decision or raw.review)
+  local state = trimmed(raw.state or raw.status)
+  local url = trimmed(raw.url or raw.html_url)
+  return {
+    raw = raw,
+    number = number,
+    number_text = tostring(number),
+    title = title,
+    url = url,
+    state = state,
+    isDraft = is_draft,
+    author = author,
+    baseRefName = base,
+    headRefName = head,
+    reviewDecision = review,
+    worker = worker,
+    assignment = assignment,
+    is_worker = worker ~= nil or assignment ~= "",
+    body = body,
+    checks = checks,
+    index = index,
+  }
+end
+
+function M.pulls_list(result, project_id)
+  local raw = type(result) == "table" and result or {}
+  local list = raw.pulls
+  if type(list) ~= "table" then
+    list = {}
+  end
+  local pulls = {}
+  for index, entry in ipairs(list) do
+    table.insert(pulls, M.pull(entry, index, project_id))
+  end
+  return pulls
+end
+
 return M
