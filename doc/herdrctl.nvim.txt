@@ -321,8 +321,10 @@ from your manager or externally with `hc run` and exact labels:
 - Required: `herdr.project=<plugin registry project id>` and
   `herdr.role=worker`.
 - Optional display labels: `herdr.agent=<agent-id>`, `herdr.model=<model>`.
-  Worker kind comes from agent kind/agent or falls back to `worker`;
-  `herdr.kind` is not used for worker display kind.
+  Explorer badge: a worker without agent metadata shows `[agent]` with role
+  `worker`; with `agent_kind` = `opencode` it shows `[opencode]`. Backend
+  `worker.kind` falls back to `worker` (distinct from the rendered badge);
+  `herdr.kind` does not control the badge.
 - The terminal must be live (not `finished`); finished entries are ignored.
 - When returned label metadata is present and nonempty, project and role are
   verified and rows with another project ID or role (backend/frontend/qa) are
@@ -487,8 +489,10 @@ Manager/worker labels: `herdr.project=<registry project id>`,
 `herdr.model`, `herdr.title` (shells). Manager/worker discovery queries exact
 project+role labels and verifies present/nonempty returned label metadata;
 compact rows with absent/empty labels from that filtered query are trusted.
-Worker display kind derives from `agent_kind`/`agent` or `worker`, not
-`herdr.kind`. `projects.add` stores local paths as normalized absolute paths
+Worker explorer badge: `[agent]` without agent metadata (role `worker`), or
+`[opencode]` for `agent_kind` = `opencode`; backend `worker.kind` falls back
+to `worker` separately, and `herdr.kind` does not control the badge.
+`projects.add` stores local paths as normalized absolute paths
 preserving symlinks; realpath is used for duplicate detection/UI matching,
 not storage. `close`/`detach` never invoke hc kill/rm. Services expose
 `configure(input)` for backend settings (hc_path, data_dir, machines_path,

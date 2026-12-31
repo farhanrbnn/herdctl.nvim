@@ -167,8 +167,9 @@ The workspace is one dedicated Neovim tabpage:
 - **Terminal area (right, bottom):** the active native terminal buffer
   attached with `hc attach`, or a placeholder when no tab is open.
 
-Agent rows show a kind badge such as `[codex]` or `[opencode]`, name, model
-(when known), status, and role. Display statuses normalize backend lifecycle
+Agent rows show a kind badge such as `[codex]`, `[opencode]`, or `[agent]`
+(for a worker without agent metadata), name, model (when known), status, and
+role. Display statuses normalize backend lifecycle
 values: `done` → `complete`, `blocked` → `needs approval`, `working`, `idle`,
 `exited`, and other values are shown as `needs approval`/`complete`/etc. as
 applicable. Data refreshes on open, on machine/project selection, after
@@ -454,10 +455,11 @@ labels that match the project record:
   `frontend`, or `qa`) are rejected. Compact rows with absent/empty labels
   returned by the filtered `hc ls` query are trusted, which does not promise
   adoption of arbitrary unlabeled terminals.
-- Optional display labels: `herdr.agent=<agent-id>`,
-  `herdr.model=<model>`. Worker kind comes from the agent kind/agent
-  (`herdr.agent`) or falls back to `worker`; `herdr.kind` is not used for
-  worker display kind.
+- Optional display labels: `herdr.agent=<agent-id>`, `herdr.model=<model>`.
+  In the explorer, a worker without agent metadata shows the `[agent]` badge
+  with role `worker`; with `agent_kind` = `opencode` it shows `[opencode]`.
+  The backend service field `worker.kind` falls back to `worker`, distinct
+  from the rendered badge, and `herdr.kind` does not control the badge.
 - The terminal must be live (state not `finished`); finished terminals are
   excluded.
 - `<project-id>` is the generated `project-...` id stored in `projects.json`,
@@ -658,7 +660,7 @@ Common issues:
 | `agent_not_installed`, `unknown_agent` | Pick an agent shown in the dialog (only installed candidates are listed) or add it to the configured candidates; reset/refresh after changing configuration. |
 | SSH project/manager/shell failures | Ensure the machine is listed and connected; run `hc machine login <label>` after a `needs_login` error; check `hc` version supports `--on` and JSON output. Errors show `kind`, `message`, and hint/run details in the explorer footer and dialog. |
 | Manager not found / duplicate manager concern | Ensure the manager terminal is live and labelled `herdr.project=<plugin registry project-id>` plus exact `herdr.role=manager` (and optional kind/agent labels). Discovery queries those exact labels: when returned label metadata is present/nonempty, both are verified and other project IDs/roles are skipped; compact rows with absent/empty labels from that filtered query are trusted. Finished terminals are ignored. `projects.launch_manager` reconnects to a matching live manager; relaunch/refresh with `r`. Live sessions for the selected machine can always be attached directly from **Sessions**. |
-| Worker missing from Agents | Confirm the worker is live (not finished) and labelled `herdr.project=<project-id>` plus exact `herdr.role=worker`; project id is the generated id in `projects.json`, not the name. When returned label metadata is nonempty the backend verifies both and rejects other project IDs or roles (such as `backend`/`frontend`/`qa`); compact rows with absent/empty labels from the filtered query are trusted. Worker display kind comes from `herdr.agent`/agent kind or falls back to `worker` (not `herdr.kind`). Discovery only sees what `hc ls --json` returns; press `r` or reselect the project. The plugin does not spawn workers itself. |
+| Worker missing from Agents | Confirm the worker is live (not finished) and labelled `herdr.project=<project-id>` plus exact `herdr.role=worker`; project id is the generated id in `projects.json`, not the name. When returned label metadata is nonempty the backend verifies both and rejects other project IDs or roles (such as `backend`/`frontend`/`qa`); compact rows with absent/empty labels from the filtered query are trusted. A worker without agent metadata still renders as `[agent]` with role `worker`; see [Worker discovery and label limitations](#worker-discovery-and-label-limitations). Discovery only sees what `hc ls --json` returns; press `r` or reselect the project. The plugin does not spawn workers itself. |
 | Status looks stale | The workspace does not poll; press `r` (refresh) or reselect machine/project. Terminal exit updates its tab status automatically. SSH login completions require retry/refresh. |
 | Terminal tab shows `[exited]` / attachment lost | The local `hc attach` client or command ended. Close with `x` and create a new shell (`t`), or reattach the persistent session from **Sessions**; the Herdr session itself is not killed by the plugin. |
 | Malformed JSON / `invalid_output`, `hc_failed`, `timeout` | Check `hc --help`/version and run the failing `hc` command manually; ensure the installed `hc` supports the flags/json used by backend services. Retry with `r`; errors never crash the workspace. |
@@ -692,7 +694,7 @@ Contract:
 | `projects.list` | `{ machine_id? }` | `{ projects = { { id, name, path, machine_id, created_at }, ... } }`, optionally filtered by machine. |
 | `projects.add` | `{ name, path, machine_id }` | `project` record; validates/normalizes path (stored local path is normalized absolute preserving symlinks; realpath is used for duplicate detection, not storage), rejects duplicate name/path, persists atomically. |
 | `projects.launch_manager` | `{ project_id, agent_kind?, model? }` | `{ manager = session, launched = boolean, reconnected = boolean }`; reconnects if a live manager matches the exact project/role label query. |
-| `projects.workers` | `{ project_id }` | `{ workers = { session, ... }, manager? = session }`; live workers from `hc ls --json --label herdr.project=<id> --label herdr.role=worker` plus optional live manager. Present/nonempty returned labels must match exactly; compact rows with absent/empty labels from the filtered query are trusted. Worker display kind is agent kind/agent or `worker`, not `herdr.kind`. |
+| `projects.workers` | `{ project_id }` | `{ workers = { session, ... }, manager? = session }`; live workers from `hc ls --json --label herdr.project=<id> --label herdr.role=worker` plus optional live manager. Present/nonempty returned labels must match exactly; compact rows with absent/empty labels from the filtered query are trusted. Worker records carry `kind` (fallback `worker`), separate from the explorer badge (see below). |
 | `sessions.list` | `{ machine_id? }` | `{ sessions = { session, ... } }`; live (non-finished) terminals normalized, optionally filtered by `machine_id` (parsed from address prefix when needed). Directly attachable from the explorer Sessions section for the selected machine. |
 | `sessions.create` | `{ machine_id?, cwd?, title? }` | `session` record for a new persistent shell terminal (labels `herdr.kind=shell`, `herdr.title=<title>`; uses `--on` for non-local). |
 | `sessions.attach_info` | `{ id }` | `{ session = session, attach = { argv, command, detach_key = "ctrl+\\", persistent = true, id } }` from `hc get`. |
@@ -707,8 +709,10 @@ Session records normalize `id`/`address`, `machine_id`, `name`, `title`,
 `herdr.model`, `herdr.title` (shells). Discovery queries exact project/role
 labels; when returned label metadata is present/nonempty, project and role are
 verified (other project IDs/roles skipped); compact rows with absent/empty
-labels from those filtered queries are trusted. `herdr.kind` is not used for
-worker display kind (`agent_kind`/`agent` or `worker` is used).
+labels from those filtered queries are trusted. Backend `worker.kind` falls
+back to `worker`, distinct from the explorer badge: a worker without agent
+metadata renders `[agent]` with role `worker`, and `agent_kind` = `opencode`
+renders `[opencode]`. `herdr.kind` does not control the badge.
 
 Service modules expose `configure(input)` for advanced/test configuration
 (`hc_path`, `data_dir`, `machines_path`, `projects_path`, `timeout_ms`, `env`,
