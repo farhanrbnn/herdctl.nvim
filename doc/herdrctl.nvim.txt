@@ -249,8 +249,10 @@ Dialogs are floating form windows with buffer-local keys:
   s/<C-s> submits; q/<Esc> in normal dialog mode cancels.
 
 Dialogs:
-- Add machine: Label, Kind (local/ssh), SSH target (required for ssh).
-  Calls `machines.add`. Validation/backend errors keep the dialog open.
+- Add machine: Label, Kind (local/ssh). For ssh, SSH target (required) and
+  optional SSH port are shown; local hides and ignores both SSH fields.
+  Calls `machines.add`. Validation/backend errors keep the dialog open and
+  preserve entered values.
 - Register project: Name, Path, Machine; calls `projects.add`. Errors preserve
   input; success selects the project and loads workers.
 - Manager setup: Project, Agents detection status, optional existing
@@ -276,18 +278,35 @@ Core profiles, not arbitrary hosts. `machines.status` can inspect local/SSH
 records via the service API.
 
 Add machine (A):
-- Local: label-only; calls `machines.add({ label, kind = "local" })`, verifies
-  `hc server status --json`, and persists the relabelled local machine in
-  `machines.json`. The local id stays `local`.
-- SSH: label + target required; calls `hc machine add --json --name <label>
-  <target>`. The dialog does not pass `--install` or install Herdr remotely.
+- Local: label-only; SSH target/port fields are hidden and ignored even if
+  filled before switching Kind to local. Calls
+  `machines.add({ label, kind = "local" })`, verifies `hc server status
+  --json`, and persists the relabelled local machine in `machines.json`. The
+  local id stays `local`.
+- SSH: Label, required SSH target and optional SSH port (shown only for ssh).
+  Blank port leaves the target unchanged, including SSH aliases (`prod`),
+  inline ports (`dev@server:2200`), and SSH config defaults. Decimal port
+  1-65535 is accepted; `dev@server` + `2222` submits
+  `machines.add({ label, kind = "ssh", target = "dev@server:2222" })` using
+  the existing single target argument (no separate port API field). Examples:
+  `prod` + blank -> `prod`; `prod` + `2222` -> `prod:2222`; `dev@server` +
+  blank -> `dev@server`; `dev@192.0.2.10` + `2222` ->
+  `dev@192.0.2.10:2222`; `dev@server:2200` + blank -> `dev@server:2200`.
+  Inline port plus separate port is rejected asking to enter the port once;
+  non-decimal text, 0, and 65536+ are rejected before any backend call.
+  Unbracketed IPv6 with a separate port is rejected with guidance to use an
+  SSH config Host alias from `~/.ssh/config`; hc 0.1.23 documents aliases and
+  `user@host:port`, not IPv6 target syntax. The dialog does not pass
+  `--install` or install Herdr remotely.
 
 If hc requires interactive SSH authentication (needs_login/password/host key),
 the backend returns an asynchronous normalized `needs_login` error with
-`hint`, `interactive`, and `interactive_command`. The dialog stays open and
-shows `Hint:` and `Run:`; run that command in an external interactive terminal,
-finish login, then retry or press `r` to refresh. Neovim never blocks on SSH
-input. Existing machines needing login can use `hc machine login <label>`.
+`hint`, `interactive`, and `interactive_command`, reusing the same composed
+target once. The dialog stays open, retains the raw SSH target and port form
+values, and shows `Hint:` and `Run:`; run that command in an external
+interactive terminal, finish login, then retry (the target is composed once,
+without duplicating the port) or press `r` to refresh. Neovim never blocks on
+SSH input. Existing machines needing login can use `hc machine login <label>`.
 Editing/removing/disabling SSH profiles is left to `hc`/outside the UI. SSH
 machines and terminals are owned by Herdr Core.
 
@@ -520,8 +539,10 @@ Common recovery:
   repository are installed; sync plugin and rerun health.
 - `needs_login`: run the displayed `Run:`/`Hint:` command (or `hc machine
   login <label>`) in an external interactive terminal, then retry/refresh.
-  Full kind/message/context/field/hint/Run/Login/Interactive fields remain
-  in Actions -> Status details even with notify_errors=false.
+  Add machine keeps form values on error; retry composes an optional SSH port
+  into the target once. Full kind/message/context/field/hint/Run/Login/
+  Interactive fields remain in Actions -> Status details even with
+  notify_errors=false.
 - `invalid_path`, `duplicate_name`, `duplicate_path`: fix path/name; names are
   globally unique case-insensitively, local path must be an existing
   directory, remote path absolute POSIX.
@@ -559,6 +580,8 @@ JSON-like Lua tables; callback can be passed without input where applicable.
 
   machines.list({}, cb) -> { machines }
   machines.add({ label, kind = "local"|"ssh", target? }, cb) -> machine
+    -- SSH target is one argument; UI composes optional :port into it, no
+    -- separate port field; local ignores target; interactive retry reuses it
   machines.status({ id? }, cb) -> machine_status
   agents.detect({ machine_id?, path?, candidates? }, cb) -> { agents }
   projects.list({ machine_id? }, cb) -> { projects }
@@ -609,8 +632,11 @@ Frontend tests cover project sidebar scope/empty states/focus highlights,
 Actions menu and submenus/focus restoration, attach-session scoping/warnings,
 transient timeout and Status details with notify_errors=false, active context
 tags/details, stale-response guards, configurable shortcuts/terminal input,
-long names/resizing at 80/120/narrow widths, rendered layouts, dialogs,
-manager launch/reconnect, terminal tabs/detach/reopen, and health.
+long names/resizing at 80/120/narrow widths, rendered layouts, dialogs
+(including optional SSH port composition, blank/alias/inline targets, range
+limits, inline conflicts, IPv6 alias guidance, SSH-to-local switching, error
+retention and retry), manager launch/reconnect, terminal tabs/detach/reopen,
+and health.
 
 ================================================================================
 17. FEATURE STATUS AND FUTURE WORK                        *herdrctl-future*

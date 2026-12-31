@@ -8,6 +8,70 @@ local function trim(value)
   return (tostring(value or ""):gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
+local function normalize_ssh_port(value)
+  local raw = trim(value)
+  if raw == "" then
+    return nil, nil
+  end
+  if not raw:match("^%d+$") then
+    return nil, "SSH port must be a decimal number from 1 to 65535"
+  end
+  local digits = raw:gsub("^0+", "")
+  if digits == "" or #digits > 5 then
+    return nil, "SSH port must be a decimal number from 1 to 65535"
+  end
+  local number = tonumber(digits)
+  if not number or number < 1 or number > 65535 then
+    return nil, "SSH port must be a decimal number from 1 to 65535"
+  end
+  return tostring(number), nil
+end
+
+local function ssh_target_info(target)
+  local host = target
+  local _, after_at = target:match("^(.*)@(.*)$")
+  if after_at ~= nil then
+    host = after_at
+  end
+  if host:sub(1, 1) == "[" then
+    local close = host:find("]", 2, true)
+    if close then
+      local suffix = host:sub(close + 1)
+      return { has_port = suffix:sub(1, 1) == ":" }
+    end
+  end
+  local _, colons = host:gsub(":", "")
+  if colons == 0 then
+    return { has_port = false }
+  elseif colons == 1 then
+    return { has_port = true }
+  end
+  return { has_port = false, unbracketed_ipv6 = true }
+end
+
+local function ssh_composed_target(values)
+  local target = trim(values.target)
+  if target == "" then
+    return nil, "SSH target is required for an ssh machine"
+  end
+  local raw_port = trim(values.port)
+  if raw_port == "" then
+    return target, nil
+  end
+  local port, port_err = normalize_ssh_port(raw_port)
+  if port_err then
+    return nil, port_err
+  end
+  local info = ssh_target_info(target)
+  if info.has_port then
+    return nil, "SSH port is specified in both the SSH target and SSH port; enter the port once (in either field, not both)"
+  end
+  if info.unbracketed_ipv6 then
+    return nil, "Unbracketed IPv6 target cannot be combined with a separate SSH port; use an SSH config alias (a Host entry in ~/.ssh/config) as the target instead, with the port set there or in the SSH port field"
+  end
+  return target .. ":" .. port, nil
+end
+
 local function wrap_close(d, ctx)
   local previous = d.on_close
   d.on_close = function(closed)
@@ -23,6 +87,9 @@ end
 
 function M.open_add_machine(ws, ctx)
   ctx = ctx or {}
+  local function ssh_field_visible(values)
+    return values.kind == "ssh"
+  end
   local d
   d = dialog.open({
     title = "Add machine",
@@ -40,14 +107,30 @@ function M.open_add_machine(ws, ctx)
           { label = "ssh", value = "ssh" },
         },
       },
-      { name = "target", label = "SSH target", type = "text", value = ctx.target or "" },
+      {
+        name = "target",
+        label = "SSH target",
+        type = "text",
+        value = ctx.target or "",
+        visible = ssh_field_visible,
+      },
+      {
+        name = "port",
+        label = "SSH port",
+        type = "text",
+        value = ctx.port or "",
+        visible = ssh_field_visible,
+      },
     },
     validate = function(values)
       if trim(values.label) == "" then
         return "Label is required"
       end
-      if values.kind == "ssh" and trim(values.target) == "" then
-        return "SSH target is required for an ssh machine"
+      if values.kind == "ssh" then
+        local _, err = ssh_composed_target(values)
+        if err then
+          return err
+        end
       end
       return nil
     end,
@@ -56,8 +139,12 @@ function M.open_add_machine(ws, ctx)
         label = trim(values.label),
         kind = values.kind,
       }
-      local target = trim(values.target)
-      if target ~= "" then
+      if values.kind == "ssh" then
+        local target, err = ssh_composed_target(values)
+        if err then
+          form:set_error({ kind = "validation", message = err })
+          return
+        end
         input.target = target
       end
       backend.call("machines", "add", input, function(err, result)

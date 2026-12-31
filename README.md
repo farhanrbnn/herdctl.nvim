@@ -195,10 +195,18 @@ All workspace mappings are buffer-local and configurable through `opts.keys`.
   registry entry (no longest-prefix guarantee). For nested projects such as
   `/work/app` and `/work/app/packages/api`, switch to the intended project
   explicitly from Actions (`p`) → **Switch project** if the match is ambiguous.
-- **SSH is owned by hc.** Local Add machine relabels the local machine; SSH
-  profiles and terminals belong to Herdr Core (`hc`). SSH add does not pass
-  `--install`. For interactive SSH login, run the `Run:`/`Hint:` command in an
-  external terminal, then retry or refresh with `r`. Workspace errors appear
+- **SSH is owned by hc.** Local Add machine relabels the local machine and
+  ignores SSH fields. SSH Add machine shows SSH target and an optional SSH
+  port; a blank port leaves aliases, inline ports, and SSH config defaults
+  unchanged. A decimal port 1–65535 is composed into the existing target
+  argument (`dev@server` + `2222` → `dev@server:2222`); inline-port conflicts
+  are rejected asking to enter the port once, and ambiguous unbracketed IPv6
+  with a separate port is rejected with guidance to use an SSH config `Host`
+  alias (`hc` 0.1.23 documents aliases and `user@host:port`, not IPv6 syntax).
+  SSH profiles and terminals belong to Herdr Core (`hc`). SSH add does not
+  pass `--install`. For interactive SSH login, run the `Run:`/`Hint:` command
+  in an external terminal, then retry or refresh with `r`; form values stay
+  intact and retry uses the same composed target once. Workspace errors appear
   as a transient message near the terminal; Actions (`p`) → **Status details**
   keeps the full error kind, message, context, field, hint, Run/Login and
   interactive guidance even when `notify_errors = false`.
