@@ -132,9 +132,14 @@ services (the check is read-only, does not run `hc`, and checks `PATH` only;
    is selected and its workers load.
 
 3. Launch a manager: press `m`. The **Manager setup** dialog detects installed
-   coding agents for the selected machine. Choose Agent (and optionally
-   Model), then press `s` to launch or reconnect. The manager starts as a
-   persistent, labelled Herdr terminal and its attach tab opens.
+   coding agents for the selected machine. Choose Agent, then press `<CR>` on
+   **Model** to browse or filter its catalog (`j`/`k`, `/` filter, `r` retry);
+   select a listed model ID or **Agent default** (which omits the model
+   argument). Press `s` to launch or reconnect. The manager starts as a
+   persistent, labelled Herdr terminal and its attach tab opens. The picker
+   shows the catalog source/fallback and explains unavailable, empty, or
+   failed discovery; Agent default always remains available, and arbitrary
+   free text is never accepted.
 
 4. Interact in the terminal. To return to the sidebar from terminal mode,
    press `<C-\><C-n>` (Neovim's terminal escape), then `<C-h>`. Press `t` to
@@ -213,7 +218,15 @@ All workspace mappings are buffer-local and configurable through `opts.keys`.
 - **Agent detection checks executables only** (`codex`, `claude`, `opencode`,
   `gemini`, `agy`, `aider` by default), not login, model availability, or
   runtime readiness. Candidate overrides use the backend service module's
-  `configure()`, not top-level `setup()` keys.
+  `configure()`, not top-level `setup()` keys. Manager setup uses
+  `agents.models` catalogs: `configured` (`candidate.models` takes
+  precedence), `opencode` (`opencode models`), `codex` (`codex debug models
+  --bundled`, a shipped offline catalog), and `agy` (`agy models`).
+  Unconfigured Claude/Gemini/Aider return an unavailable state with a reason
+  and no CLI call; empty lists and normalized failures are shown separately.
+  A catalog listing does not verify account access. Switching agents clears
+  the previous model, stale model responses are ignored, and reconnect keeps
+  the running manager's reported model.
 - **Persistence:** `projects.json` (stored paths preserve symlinks) and
   `machines.json` live under `stdpath("data")/herdrctl` or
   `HERDRCTL_DATA_DIR`; corrupt JSON is preserved

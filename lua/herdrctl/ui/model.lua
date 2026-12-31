@@ -635,4 +635,78 @@ function M.active_tab_tag(ws, tab)
   return ""
 end
 
+function M.model_catalog(raw)
+  local result = {
+    models = {},
+    source = "",
+    fallback = false,
+    available = true,
+    unsupported = false,
+    message = "",
+  }
+  if type(raw) ~= "table" then
+    return result
+  end
+  local list = raw.models
+  if type(list) ~= "table" then
+    list = {}
+  end
+  local seen = {}
+  for _, entry in ipairs(list) do
+    local id = nil
+    local label = nil
+    if type(entry) == "string" then
+      id = entry
+      label = entry
+    elseif type(entry) == "table" then
+      id = entry.id
+      if id == nil then id = entry.value end
+      if id == nil then id = entry.model end
+      if id == nil then id = entry.name end
+      label = entry.label or entry.name or id
+    end
+    if type(id) == "string" and id ~= "" and not seen[id] then
+      seen[id] = true
+      if type(label) ~= "string" or label == "" then
+        label = id
+      end
+      table.insert(result.models, { id = id, label = label })
+    end
+  end
+  if type(raw.source) == "string" then
+    result.source = raw.source
+  end
+  result.fallback = raw.fallback == true or raw.is_fallback == true
+  result.available = raw.available ~= false
+  result.unsupported = raw.unsupported == true or raw.supported == false or not result.available
+  local source = result.source:lower()
+  if source:find("unsupported", 1, true) or source:find("unavailable", 1, true) then
+    result.unsupported = true
+  end
+  if type(raw.message) == "string" then
+    result.message = raw.message
+  elseif type(raw.reason) == "string" then
+    result.message = raw.reason
+  elseif type(raw.detail) == "string" then
+    result.message = raw.detail
+  end
+  return result
+end
+
+function M.model_error_state(err)
+  if type(err) ~= "table" then
+    return "error"
+  end
+  local kind = tostring(err.kind or "error"):lower()
+  if kind == "unsupported" or kind == "not_supported"
+      or kind == "models_unsupported" or kind == "models_unavailable"
+      or kind == "model_discovery_unsupported" or kind == "agent_models_unsupported" then
+    return "unsupported"
+  end
+  if kind:find("unsupported", 1, true) or kind:find("not_supported", 1, true) then
+    return "unsupported"
+  end
+  return "error"
+end
+
 return M
