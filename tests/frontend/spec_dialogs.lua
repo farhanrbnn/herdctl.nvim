@@ -7,6 +7,11 @@ local function dialog_lines(dialog)
   return table.concat(api.nvim_buf_get_lines(dialog.buf, 0, -1, false), "\n")
 end
 
+local function flatten(text)
+  local value = tostring(text or ""):gsub("%s+", " ")
+  return (value:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
 local function field_named(dialog, name)
   for _, field in ipairs(dialog.fields or {}) do
     if field.name == name then
@@ -533,6 +538,8 @@ test("manager setup detects agents, launches manager, and opens its terminal tab
   h.assert_equals(model_field.type, "picker")
   h.assert_equals(model_field.picker_source, "codex")
   h.assert_equals(#model_field.options, 3)
+  h.assert_true(field_named(dialog, "reconnect") == nil,
+    "new manager setup has no reconnect-only guidance")
   h.assert_contains(dialog_lines(dialog), "Model: < Agent default >")
   h.assert_contains(dialog_lines(dialog), "Models: 3 listed · Source: codex")
   local detect_calls = fixtures.calls_for(calls, "agents", "detect")
@@ -596,6 +603,7 @@ test("manager setup reconnects an existing manager without duplicating it", func
   local dialog = workspace.open_manager_dialog()
   wait_manager_agents(workspace)
   wait_model_state(dialog, "ready")
+  h.assert_equals(api.nvim_get_current_win(), dialog.win, "manager setup keeps dialog focus")
   local manager_info = nil
   for _, field in ipairs(dialog.fields) do
     if field.name == "manager" then
@@ -603,7 +611,25 @@ test("manager setup reconnects an existing manager without duplicating it", func
     end
   end
   h.assert_true(manager_info ~= nil and manager_info:find("demo manager", 1, true) ~= nil)
+  local reconnect = field_named(dialog, "reconnect")
+  h.assert_true(reconnect ~= nil, "existing manager dialog shows reconnect guidance")
+  local dialog_text = dialog_lines(dialog)
+  local flat_dialog = flatten(dialog_text)
+  h.assert_contains(flat_dialog,
+    "Reconnect preserves this session and its existing instructions without restarting it; no workflow is auto-sent.")
+  h.assert_contains(dialog_text, "Actions → Copy worker workflow",
+    "reconnect guidance keeps the Actions path together")
+  h.assert_contains(flat_dialog, "Close this dialog, then use: Actions → Copy worker workflow to paste manually.")
   h.assert_equals(dialog.values.model, "")
+  h.assert_equals(fixtures.count_calls(calls, "projects", "launch_manager"), 0,
+    "opening manager setup must not launch or reconnect a manager")
+  h.assert_equals(fixtures.count_calls(calls, "projects", "worker_workflow"), 0,
+    "opening manager setup must not fetch workflow automatically")
+  h.assert_equals(fixtures.count_calls(calls, "inbox", "respond"), 0,
+    "opening manager setup must not send any message")
+  h.assert_equals(fixtures.count_calls(calls, "sessions", "create"), 0)
+  h.assert_equals(#h.clipboard_reads(), 0)
+  h.assert_equals(#h.clipboard_copies(), 0)
   dialog:submit()
   h.wait_for(2000, function()
     local current = workspace.get_state()
@@ -630,6 +656,106 @@ test("manager setup reconnects an existing manager without duplicating it", func
   h.assert_true(manager_count >= 1)
   h.assert_equals(ws.status.kind, "success")
   h.assert_contains(ws.status.message, "demo manager")
+  h.assert_equals(api.nvim_get_current_win(), ws.area_win,
+    "reconnect focuses the existing manager terminal")
+  h.assert_equals(fixtures.count_calls(calls, "inbox", "respond"), 0,
+    "reconnect must not auto-send workflow or any message")
+  h.assert_equals(fixtures.count_calls(calls, "projects", "worker_workflow"), 0,
+    "reconnect must not auto-fetch or paste workflow text")
+  h.assert_equals(fixtures.count_calls(calls, "sessions", "create"), 0,
+    "reconnect must not restart or create a manager session")
+  h.assert_equals(fixtures.count_calls(calls, "sessions", "close"), 0,
+    "reconnect must not kill or close the existing manager")
+  h.assert_equals(#h.clipboard_reads(), 0)
+  h.assert_equals(#h.clipboard_copies(), 0)
+end)
+
+test("manager setup reconnect guidance fits narrow layouts without side effects", function()
+  local workspace = require("herdrctl.ui.workspace")
+  local model = require("herdrctl.ui.model")
+
+  local function assert_dialog_on_screen(dialog, label)
+    local pos = api.nvim_win_get_position(dialog.win)
+    local width = api.nvim_win_get_width(dialog.win)
+    local height = api.nvim_win_get_height(dialog.win)
+    local outer_width = width + 2
+    local outer_height = height + 2
+    h.assert_true(pos[1] >= 0, label .. ": top border on screen")
+    h.assert_true(pos[2] >= 0, label .. ": left border on screen")
+    h.assert_true(pos[1] + outer_height - 1 <= vim.o.lines - 1,
+      string.format("%s: bottom border on screen (row %d + outer height %d > %d lines)",
+        label, pos[1], outer_height, vim.o.lines))
+    h.assert_true(pos[2] + outer_width - 1 <= vim.o.columns - 1,
+      string.format("%s: right border on screen (col %d + outer width %d > %d columns)",
+        label, pos[2], outer_width, vim.o.columns))
+    local config = api.nvim_win_get_config(dialog.win)
+    h.assert_equals(config.relative, "editor")
+    h.assert_true(config.border ~= nil and config.border ~= "none", label .. ": rounded border exists")
+    return width, height
+  end
+
+  local function run_case(columns, lines)
+    vim.o.columns = columns
+    vim.o.lines = lines
+    local services, state, calls = fixtures.make()
+    local ws = h.open_workspace(services, "/tmp/herdr-demo")
+    local sessions_before = #state.sessions
+    local dialog = workspace.open_manager_dialog()
+    wait_manager_agents(workspace)
+    wait_model_state(dialog, "ready")
+    local label = string.format("%dx%d", columns, lines)
+    h.assert_equals(api.nvim_get_current_win(), dialog.win, label .. ": dialog focus")
+    local width = assert_dialog_on_screen(dialog, label)
+    local buf_lines = api.nvim_buf_get_lines(dialog.buf, 0, -1, false)
+    for _, line in ipairs(buf_lines) do
+      h.assert_true(model.display_width(line) <= width,
+        string.format("%s: line %q exceeds dialog width %d", label, line, width))
+    end
+    local text = table.concat(buf_lines, "\n")
+    local flat = flatten(text)
+    h.assert_contains(flat,
+      "Reconnect preserves this session and its existing instructions without restarting it; no workflow is auto-sent.")
+    h.assert_contains(text, "Actions → Copy worker workflow")
+    h.assert_contains(flat, "Close this dialog, then use: Actions → Copy worker workflow to paste manually.")
+    h.assert_contains(flat, "manager")
+    h.assert_contains(flat, "demo manager")
+
+    dialog:move(3)
+    h.assert_equals(dialog.active, 4, label .. ": reconnect field selected")
+    h.assert_equals(dialog.fields[dialog.active].name, "reconnect")
+    local reconnect_line = dialog._field_line_numbers.reconnect
+    h.assert_true(reconnect_line ~= nil, label .. ": reconnect field line mapped")
+    h.assert_equals(api.nvim_win_get_cursor(dialog.win)[1], reconnect_line,
+      label .. ": reconnect guidance selected")
+    local visible_top = api.nvim_win_call(dialog.win, function()
+      return vim.fn.line("w0")
+    end)
+    local visible_bottom = api.nvim_win_call(dialog.win, function()
+      return vim.fn.line("w$")
+    end)
+    h.assert_true(reconnect_line >= visible_top and reconnect_line <= visible_bottom,
+      label .. ": reconnect guidance visible in window")
+
+    h.feed("<Esc>")
+    h.wait_for(500, function()
+      return workspace.get_state().dialog == nil
+    end, label .. ": manager dialog closes with escape")
+    h.assert_equals(api.nvim_get_current_win(), ws.explorer_win, label .. ": close restores focus")
+    h.assert_equals(ws.status.kind, "info")
+    h.assert_equals(fixtures.count_calls(calls, "projects", "launch_manager"), 0)
+    h.assert_equals(fixtures.count_calls(calls, "projects", "worker_workflow"), 0)
+    h.assert_equals(fixtures.count_calls(calls, "inbox", "respond"), 0)
+    h.assert_equals(fixtures.count_calls(calls, "sessions", "create"), 0)
+    h.assert_equals(#h.clipboard_reads(), 0)
+    h.assert_equals(#h.clipboard_copies(), 0)
+    h.assert_equals(#state.sessions, sessions_before)
+    workspace.close()
+  end
+
+  run_case(40, 20)
+  run_case(40, 16)
+  run_case(80, 24)
+  run_case(120, 30)
 end)
 
 test("manager setup displays agent detection errors and empty agent lists", function()

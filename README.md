@@ -150,7 +150,11 @@ services (the check is read-only, does not run `hc`, and checks `PATH` only;
    persistent, labelled Herdr terminal and its attach tab opens. The picker
    shows the catalog source/fallback and explains unavailable, empty, or
    failed discovery; Agent default always remains available, and arbitrary
-   free text is never accepted.
+   free text is never accepted. When a live manager already exists, the
+   dialog shows a **Reconnect** notice explaining that reconnecting preserves
+   the session and its existing instructions, does not restart the manager,
+   and never auto-sends workflow text; close the dialog and use Actions →
+   **Copy worker workflow** for manual paste.
 
 4. Interact in the terminal. To return to the sidebar from terminal mode,
    press `<C-\><C-n>` (Neovim's terminal escape), then `<C-h>`. Press `t` to
@@ -160,8 +164,8 @@ services (the check is read-only, does not run `hc`, and checks `PATH` only;
    untouched. For an existing manager, Actions → **Copy worker workflow**
    copies project-specific delegation instructions for manual paste (system
    clipboard, or unnamed Vim register with a warning and paste guidance when
-   the clipboard is unavailable); it never reads clipboard contents or
-   auto-sends into the manager.
+   the clipboard is unavailable); it never reads clipboard contents, restarts
+   a manager, or auto-sends into the manager.
 
 5. Open project management views from the clickable top-right tab bar entries
    (`Inbox`, `Dashboard`, `PRs`), the compact Actions fallback (`p`), or
@@ -347,6 +351,32 @@ All workspace mappings are buffer-local and configurable through `opts.keys`.
   for missing rows/labels when a worker is absent. There is no automatic
   migration of background jobs, service start, repository policy edit,
   deployment, or merge.
+- **Ordinary request → Inbox approval → worker verification:** the manager
+  workflow covers the interval between a normal user request and approval.
+  Treat any implementation request, including a one-line change such as a font
+  change, as a task to plan and delegate; the manager may inspect, plan, review
+  and report, but must not edit project files or implement a fallback. Leave
+  questions and ordinary chat alone. The manager publishes a scoped Inbox plan
+  with Backend, Frontend and QA and waits for that exact revision's approval;
+  approval authorizes dispatch without another request to “spawn a worker”.
+  For a font change, Frontend implements, Backend reviews with evidence, and QA
+  verifies. No worker starts on startup or before approval. After approval the
+  manager reuses or launches separate persistent Herdr terminals, verifies
+  live role addresses, assigned worktrees and project labels, reports
+  addresses, and surfaces launch failures as blockers rather than falling back
+  to manager edits or internal subagents; the six-worker cap and existing
+  safeguards remain in force.
+- **Failure recovery and limits:** if the plan is rejected, revised to a new
+  revision, a launch fails, a worker is missing or blocked, labels/worktrees
+  do not match, capacity is reached, or a remote/auth error occurs, stop and
+  report the exact blocker with evidence, preserve existing sessions,
+  worktrees, and changes, and ask the user; never silently replace, relabel,
+  kill, duplicate, or fall back to manager edits or internal subagents. The
+  manager workflow is delivered by the backend for new launches and copied
+  manually for existing managers; the plugin never auto-sends it or restarts a
+  manager. Third-party managers control their own tools: prompt instructions
+  and fixture-based frontend tests cannot prove live agent compliance, so
+  verify live identities and addresses through Herdr/`hc`.
 
 The detailed guide covers dialog fields, SSH login handling, worker labels and
 limitations, Inbox/Dashboard/PRs behavior and safety guards, configuration,
