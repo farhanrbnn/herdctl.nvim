@@ -12,9 +12,41 @@ local M = {}
 
 local state = nil
 local tab_counter = 0
+local open_feature_panel
 
 local function alive(ws)
   return state == ws and ws ~= nil and ws.open and api.nvim_tabpage_is_valid(ws.tabpage)
+end
+
+local function close_feature_dialog(ws)
+  if not ws or not ws.dialog or ws.dialog.closed then
+    return
+  end
+  if ws.dialog.feature then
+    ws.dialog:close()
+  end
+end
+
+local function empty_inbox_summary(project_id)
+  return {
+    project_id = project_id,
+    messages = {},
+    unread_count = 0,
+    urgent_count = 0,
+    loading = false,
+    loaded = false,
+    error = nil,
+  }
+end
+
+local function reset_inbox_summary(ws)
+  if not ws then
+    return
+  end
+  ws.inbox = empty_inbox_summary(nil)
+  if alive(ws) then
+    tabbar.render(ws)
+  end
 end
 
 local function clipboard_provider_available()
@@ -62,6 +94,136 @@ end
 
 local function selected_project(ws)
   return model.find_by_id(ws.projects or {}, ws.selected_project_id)
+end
+
+function M.update_inbox_summary(ws, project_id, result, already_normalized)
+  if not ws or not ws.open then
+    return false
+  end
+  if tostring(ws.selected_project_id or "") ~= tostring(project_id or "") then
+    return false
+  end
+  local summary
+  if already_normalized then
+    summary = {
+      messages = type(result) == "table" and type(result.messages) == "table" and result.messages or {},
+      unread_count = math.max(0, tonumber(type(result) == "table" and result.unread_count or 0) or 0),
+      urgent_count = math.max(0, tonumber(type(result) == "table" and result.urgent_count or 0) or 0),
+    }
+  else
+    summary = model.inbox_summary(result)
+  end
+  ws.inbox = ws.inbox or empty_inbox_summary(project_id)
+  ws.inbox.project_id = project_id
+  ws.inbox.messages = summary.messages
+  ws.inbox.unread_count = summary.unread_count
+  ws.inbox.urgent_count = summary.urgent_count
+  ws.inbox.loading = false
+  ws.inbox.loaded = true
+  ws.inbox.error = nil
+  if alive(ws) then
+    tabbar.render(ws)
+  end
+  return true
+end
+
+local function load_inbox_summary(ws, opts)
+  opts = opts or {}
+  if not alive(ws) then
+    return false
+  end
+  local token = next_token(ws, "inbox_summary")
+  local project = selected_project(ws)
+  if not project then
+    ws.inbox = empty_inbox_summary(nil)
+    tabbar.render(ws)
+    return false
+  end
+  local project_id = project.id
+  if type(ws.inbox) ~= "table" or tostring(ws.inbox.project_id or "") ~= tostring(project_id) then
+    ws.inbox = empty_inbox_summary(project_id)
+  end
+  ws.inbox.project_id = project_id
+  ws.inbox.loading = true
+  tabbar.render(ws)
+  backend.call("inbox", "list", { project_id = model.input_id(project) }, function(err, result)
+    if not token_ok(ws, "inbox_summary", token) then
+      return
+    end
+    local current = selected_project(ws)
+    if not current or tostring(current.id) ~= tostring(project_id) then
+      return
+    end
+    ws.inbox = ws.inbox or empty_inbox_summary(project_id)
+    ws.inbox.project_id = project_id
+    ws.inbox.loading = false
+    if err then
+      ws.inbox.error = backend.normalize_error(err) or { kind = "error", message = "Unknown error" }
+      ws.inbox.loaded = false
+    else
+      local summary = model.inbox_summary(result)
+      ws.inbox.messages = summary.messages
+      ws.inbox.unread_count = summary.unread_count
+      ws.inbox.urgent_count = summary.urgent_count
+      ws.inbox.error = nil
+      ws.inbox.loaded = true
+    end
+    if alive(ws) then
+      tabbar.render(ws)
+    end
+    if type(opts.on_done) == "function" then
+      opts.on_done(ws.inbox)
+    end
+  end)
+  return true
+end
+
+local function stop_inbox_watcher(ws)
+  if not ws then
+    return
+  end
+  local timer = ws.inbox_timer
+  ws.inbox_timer = nil
+  if timer then
+    pcall(timer.stop, timer)
+    pcall(timer.close, timer)
+  end
+end
+
+local function start_inbox_watcher(ws)
+  stop_inbox_watcher(ws)
+  local interval = tonumber(config.get().inbox_refresh_ms)
+  if interval == nil or interval <= 0 then
+    return
+  end
+  local uv = vim.uv or vim.loop
+  if not uv or type(uv.new_timer) ~= "function" then
+    return
+  end
+  local timer = uv.new_timer()
+  if not timer then
+    return
+  end
+  ws.inbox_timer = timer
+  timer:start(interval, interval, vim.schedule_wrap(function()
+    if ws.inbox_timer ~= timer then
+      return
+    end
+    if not alive(ws) then
+      stop_inbox_watcher(ws)
+      return
+    end
+    if api.nvim_get_current_tabpage() ~= ws.tabpage then
+      return
+    end
+    if not selected_project(ws) then
+      return
+    end
+    if type(ws.inbox) == "table" and ws.inbox.loading then
+      return
+    end
+    load_inbox_summary(ws, { watcher = true })
+  end))
 end
 
 local function explicit_project_ids(source)
@@ -255,10 +417,20 @@ local function rebuild_agents(ws)
   ws.agents = agents
 end
 
+local function single_line_text(value)
+  local text = tostring(value or "")
+  text = text:gsub("\r\n", " "):gsub("[\r\n]+", " ")
+  return text
+end
+
 local function effective_transient(ws)
   if ws.last_error and ws.status and ws.status.kind == "error" then
     local err = ws.last_error
-    return "error", string.format("Error [%s]: %s", tostring(err.kind or "error"), tostring(err.message or ""))
+    return "error", string.format(
+      "Error [%s]: %s",
+      tostring(err.kind or "error"),
+      single_line_text(err.message or "")
+    )
   end
   local loading = {}
   for _, name in ipairs({ "machines", "projects", "workers", "sessions", "agents" }) do
@@ -271,7 +443,7 @@ local function effective_transient(ws)
   end
   local status = ws.status or {}
   local kind = status.kind or "info"
-  local message = tostring(status.message or "Ready")
+  local message = single_line_text(status.message or "Ready")
   if kind == "error" then
     return "error", "Error: " .. message
   elseif kind == "warn" then
@@ -358,7 +530,7 @@ end
 
 local function show_transient(ws, kind, message)
   close_transient_window(ws, false)
-  ws.transient = { kind = kind or "info", message = tostring(message or "") }
+  ws.transient = { kind = kind or "info", message = single_line_text(message or "") }
   if not ws.area_win or not api.nvim_win_is_valid(ws.area_win) then
     return
   end
@@ -397,6 +569,7 @@ end
 
 local function sync_transient(ws)
   local kind, message = effective_transient(ws)
+  message = single_line_text(message)
   if type(message) ~= "string" or message == "" then
     return
   end
@@ -444,6 +617,27 @@ local function set_status(ws, kind, message)
   end
   set_status_state(ws, kind, message)
   render(ws)
+end
+
+function M.set_status_message(ws, kind, message)
+  if alive(ws) then
+    set_status(ws, kind, message)
+  end
+end
+
+function M.clear_error(ws, context, message)
+  if not alive(ws) then
+    return false
+  end
+  if ws.last_error and (context == nil or ws.last_error.context == context) then
+    ws.last_error = nil
+    if ws.status and ws.status.kind == "error" then
+      ws.status = { kind = "info", message = message or "Ready" }
+    end
+    render(ws)
+    return true
+  end
+  return false
 end
 
 function M.report_error(ws, err, context)
@@ -839,11 +1033,13 @@ local function apply_project_selection(ws, project)
   local previous = ws.selected_project_id
   local next_id = project and project.id or nil
   if tostring(previous or "") ~= tostring(next_id or "") then
+    close_feature_dialog(ws)
     ws.selected_project_id = next_id
     ws.workers = {}
     ws.workers_manager = nil
     ws.loading.workers = false
-    invalidate_tokens(ws, "workers", "models", "workflow")
+    invalidate_tokens(ws, "workers", "models", "workflow", "inbox_summary")
+    ws.inbox = empty_inbox_summary(nil)
     if next_id == nil then
       ws.manager_hint = nil
     elseif ws.manager_hint and tostring(ws.manager_hint.project_id) ~= tostring(next_id) then
@@ -933,6 +1129,7 @@ local function reload_machine_data(ws, opts)
         ws.workers = {}
         ws.workers_manager = nil
         rebuild_agents(ws)
+        reset_inbox_summary(ws)
         render(ws)
         return
       end
@@ -944,10 +1141,12 @@ local function reload_machine_data(ws, opts)
       render(ws)
       if project then
         load_workers(ws)
+        load_inbox_summary(ws)
       else
         ws.workers = {}
         ws.workers_manager = nil
         rebuild_agents(ws)
+        reset_inbox_summary(ws)
       end
     end,
   })
@@ -972,7 +1171,15 @@ local function initial_load(ws)
             ws.workers = {}
             ws.workers_manager = nil
             rebuild_agents(ws)
+            reset_inbox_summary(ws)
             render(ws)
+            if ws.pending_panel then
+              local pending = ws.pending_panel
+              ws.pending_panel = nil
+              if open_feature_panel then
+                open_feature_panel(pending)
+              end
+            end
             return
           end
           local project = resolve_project(ws, { apply_requested_path = true })
@@ -989,10 +1196,19 @@ local function initial_load(ws)
           render(ws)
           if project then
             load_workers(ws)
+            load_inbox_summary(ws)
           else
             ws.workers = {}
             ws.workers_manager = nil
             rebuild_agents(ws)
+            reset_inbox_summary(ws)
+          end
+          if ws.pending_panel then
+            local pending = ws.pending_panel
+            ws.pending_panel = nil
+            if open_feature_panel then
+              open_feature_panel(pending)
+            end
           end
         end,
       })
@@ -1069,8 +1285,7 @@ local function bind_tabbar_maps(ws)
       desc = desc,
     })
   end
-  map("n", keys.activate, function()
-    local span = tabbar.span_at_cursor(ws)
+  local function activate_span(span)
     if not span then
       return
     end
@@ -1080,8 +1295,38 @@ local function bind_tabbar_maps(ws)
       M.new_shell_tab()
     elseif span.type == "actions" then
       M.open_actions_menu()
+    elseif span.type == "inbox" then
+      M.open_inbox()
+    elseif span.type == "dashboard" then
+      M.open_dashboard()
+    elseif span.type == "pulls" then
+      M.open_pulls()
     end
+  end
+  map("n", keys.activate, function()
+    activate_span(tabbar.span_at_cursor(ws))
   end, "Herdr: open tab")
+  map("n", "<LeftMouse>", function()
+    local mouse = vim.fn.getmousepos()
+    if type(mouse) ~= "table" then
+      return
+    end
+    if mouse.winid ~= nil and mouse.winid ~= 0 and mouse.winid ~= ws.tabbar_win then
+      return
+    end
+    local line = tonumber(mouse.line) or 1
+    if line ~= 1 then
+      return
+    end
+    local col = math.max(0, (tonumber(mouse.column) or 1) - 1)
+    if ws.tabbar_win and api.nvim_win_is_valid(ws.tabbar_win) then
+      pcall(api.nvim_win_set_cursor, ws.tabbar_win, {
+        1,
+        math.min(col, math.max(0, #(ws.tabbar_line or "") - 1)),
+      })
+    end
+    activate_span(tabbar.span_at_cursor(ws))
+  end, "Herdr: click tab")
   map("n", keys.actions, function()
     M.open_actions_menu()
   end, "Herdr: actions menu")
@@ -1131,6 +1376,9 @@ function M.handle_resize(ws, opts)
   render(ws)
   actions.refresh(ws)
   layout_transient_window(ws)
+  if ws.dialog and not ws.dialog.closed and type(ws.dialog.reflow) == "function" then
+    pcall(ws.dialog.reflow, ws.dialog)
+  end
   return true
 end
 
@@ -1142,6 +1390,7 @@ local function setup_lifecycle(ws)
     callback = function()
       vim.schedule(function()
         if state == ws and ws.open and not api.nvim_tabpage_is_valid(ws.tabpage) then
+          stop_inbox_watcher(ws)
           close_dialog_instance(ws, { restore = false })
           close_transient_window(ws, true)
           for _, tab in ipairs(ws.terminals or {}) do
@@ -1158,6 +1407,33 @@ local function setup_lifecycle(ws)
               pcall(api.nvim_buf_delete, buf, { force = true })
             end
           end
+        end
+      end)
+    end,
+  })
+  api.nvim_create_autocmd("TabLeave", {
+    group = group,
+    callback = function()
+      if not ws.open then
+        return
+      end
+      if ws.inbox_timer ~= nil and api.nvim_get_current_tabpage() == ws.tabpage then
+        stop_inbox_watcher(ws)
+      end
+    end,
+  })
+  api.nvim_create_autocmd("TabEnter", {
+    group = group,
+    callback = function()
+      vim.schedule(function()
+        if not alive(ws) then
+          return
+        end
+        if api.nvim_get_current_tabpage() ~= ws.tabpage then
+          return
+        end
+        if ws.inbox_timer == nil then
+          start_inbox_watcher(ws)
         end
       end)
     end,
@@ -1272,6 +1548,9 @@ function M.open(opts)
   if state and state.open and api.nvim_tabpage_is_valid(state.tabpage) then
     api.nvim_set_current_tabpage(state.tabpage)
     focus_explorer(state)
+    if state.inbox_timer == nil then
+      start_inbox_watcher(state)
+    end
     if requested and state.requested_path ~= requested then
       state.requested_path = requested
       if not state.loading.projects then
@@ -1279,8 +1558,10 @@ function M.open(opts)
         if project then
           set_status(state, "info", "Project: " .. project.name)
           load_workers(state)
+          load_inbox_summary(state)
         else
           set_status(state, "warn", "Project not registered: " .. requested .. " (press a to add)")
+          reset_inbox_summary(state)
         end
       else
         render(state)
@@ -1308,6 +1589,9 @@ function M.open(opts)
     selected_project_id = nil,
     active_terminal_id = nil,
     manager_hint = nil,
+    inbox = empty_inbox_summary(nil),
+    pending_panel = opts.panel,
+    inbox_timer = nil,
     loading = {},
     status = { kind = "info", message = "Opening workspace..." },
     last_error = nil,
@@ -1326,6 +1610,7 @@ function M.open(opts)
   state = ws
   build_view(ws, opts)
   initial_load(ws)
+  start_inbox_watcher(ws)
   return ws
 end
 
@@ -1341,6 +1626,7 @@ function M.close()
     return false
   end
   ws.open = false
+  stop_inbox_watcher(ws)
   state = nil
   ws.transient_token = (ws.transient_token or 0) + 1
   close_dialog_instance(ws, { restore = false })
@@ -1387,7 +1673,7 @@ function M.refresh()
   ws.workers_manager = nil
   ws.loading.workers = false
   ws.manager_hint = nil
-  invalidate_tokens(ws, "workers", "models", "workflow")
+  invalidate_tokens(ws, "workers", "models", "workflow", "inbox_summary")
   set_status_state(ws, "info", "Refreshing...")
   render(ws)
   load_machines(ws, {
@@ -1408,6 +1694,7 @@ function M.refresh()
             ws.workers = {}
             ws.workers_manager = nil
             rebuild_agents(ws)
+            reset_inbox_summary(ws)
             render(ws)
             return
           end
@@ -1419,10 +1706,12 @@ function M.refresh()
           render(ws)
           if project then
             load_workers(ws)
+            load_inbox_summary(ws)
           else
             ws.workers = {}
             ws.workers_manager = nil
             rebuild_agents(ws)
+            reset_inbox_summary(ws)
           end
         end,
       })
@@ -1443,7 +1732,8 @@ function M.select_machine(machine_id)
   if ws.selected_machine_id == machine.id then
     return true
   end
-  invalidate_tokens(ws, "projects", "sessions", "workers", "agents", "models", "workflow")
+  close_feature_dialog(ws)
+  invalidate_tokens(ws, "projects", "sessions", "workers", "agents", "models", "workflow", "inbox_summary")
   ws.selected_machine_id = machine.id
   ws.selected_project_id = nil
   ws.projects = {}
@@ -1455,6 +1745,7 @@ function M.select_machine(machine_id)
   ws.sessions = {}
   ws.unregistered_path = nil
   ws.selection_user_set = true
+  ws.inbox = empty_inbox_summary(nil)
   set_status_state(ws, "info", "Machine: " .. model.machine_label(machine, machine.id))
   render(ws)
   reload_machine_data(ws, {
@@ -1470,9 +1761,11 @@ function M.select_project(project_id)
     return false
   end
   if project_id == nil or project_id == "" then
-    invalidate_tokens(ws, "workers", "models", "workflow")
+    close_feature_dialog(ws)
+    invalidate_tokens(ws, "workers", "models", "workflow", "inbox_summary")
     ws.loading.workers = false
     apply_project_selection(ws, nil)
+    reset_inbox_summary(ws)
     ws.unregistered_path = nil
     set_status(ws, "info", "No project selected")
     return true
@@ -1481,7 +1774,12 @@ function M.select_project(project_id)
   if not project then
     return false
   end
-  invalidate_tokens(ws, "workers", "models", "workflow")
+  local changed = tostring(ws.selected_project_id or "") ~= tostring(project.id)
+  close_feature_dialog(ws)
+  invalidate_tokens(ws, "workers", "models", "workflow", "inbox_summary")
+  if changed then
+    ws.inbox = empty_inbox_summary(nil)
+  end
   ws.selected_project_id = project.id
   ws.unregistered_path = nil
   ws.selection_user_set = true
@@ -1504,6 +1802,7 @@ function M.select_project(project_id)
   rebuild_agents(ws)
   set_status(ws, "info", "Project: " .. project.name)
   load_workers(ws)
+  load_inbox_summary(ws)
   return true
 end
 
@@ -1960,6 +2259,7 @@ function M.open_project_dialog(ctx)
       if not alive(ws) then
         return
       end
+      close_feature_dialog(ws)
       local owner = nil
       if project.machine_id then
         owner = model.find_by_id(ws.machines, project.machine_id)
@@ -1977,7 +2277,8 @@ function M.open_project_dialog(ctx)
       ws.workers = {}
       ws.workers_manager = nil
       ws.manager_hint = nil
-      invalidate_tokens(ws, "workers", "models", "workflow")
+      invalidate_tokens(ws, "workers", "models", "workflow", "inbox_summary")
+      ws.inbox = empty_inbox_summary(nil)
       if machine_changed then
         ws.sessions = {}
         ws.agents = {}
@@ -2009,10 +2310,11 @@ function M.open_project_dialog(ctx)
           ws.unregistered_path = nil
           ws.workers = {}
           ws.workers_manager = nil
-          invalidate_tokens(ws, "workers", "models", "workflow")
+          invalidate_tokens(ws, "workers", "models", "workflow", "inbox_summary")
           rebuild_agents(ws)
           render(ws)
           load_workers(ws)
+          load_inbox_summary(ws)
         end,
       })
     end,
@@ -2364,6 +2666,51 @@ function M.copy_worker_workflow()
     set_status(ws, "success", "Worker workflow copied to clipboard; paste it into an existing manager")
   end)
   return true
+end
+
+open_feature_panel = function(kind)
+  local ws = state
+  if not alive(ws) then
+    M.open({ path = vim.fn.getcwd(), panel = kind })
+    return nil
+  end
+  local project = selected_project(ws)
+  if not project then
+    local labels = { inbox = "Inbox", dashboard = "Dashboard", pulls = "PRs" }
+    M.report_error(ws, {
+      kind = "no_project",
+      message = "Select a project before opening " .. (labels[kind] or tostring(kind)),
+    }, "project_management")
+    return nil
+  end
+  close_dialog_instance(ws)
+  local screen
+  if kind == "inbox" then
+    screen = require("herdrctl.ui.inbox").open(ws, project, { defer_start = true })
+  elseif kind == "dashboard" then
+    screen = require("herdrctl.ui.dashboard").open(ws, project, { defer_start = true })
+  elseif kind == "pulls" then
+    screen = require("herdrctl.ui.pulls").open(ws, project, { defer_start = true })
+  end
+  if screen then
+    ws.dialog = screen
+    if type(screen.start) == "function" then
+      screen.start()
+    end
+  end
+  return screen
+end
+
+function M.open_inbox()
+  return open_feature_panel("inbox")
+end
+
+function M.open_dashboard()
+  return open_feature_panel("dashboard")
+end
+
+function M.open_pulls()
+  return open_feature_panel("pulls")
 end
 
 function M.open_help_dialog()

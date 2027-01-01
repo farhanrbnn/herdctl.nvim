@@ -227,6 +227,14 @@ function M.make(opts)
     "4. Report completion via hc send; never use nested delegation or polling.",
   }, "\n")
 
+  state.inbox = deep(opts.inbox or {
+    messages = {},
+    unread_count = 0,
+    urgent_count = 0,
+  })
+  state.dashboard = deep(opts.dashboard)
+  state.pulls = deep(opts.pulls or {})
+
   state.models = deep(opts.models or {
     codex = {
       models = {
@@ -647,6 +655,269 @@ function M.make(opts)
         killed = false,
         persistent = true,
       })
+    end,
+  }
+
+  local function project_exists(project_id)
+    for _, project in ipairs(state.projects) do
+      if project.id == project_id then
+        return true
+      end
+    end
+    return false
+  end
+
+  local function inbox_counts(data)
+    local unread = data.unread_count
+    if type(unread) ~= "number" then
+      unread = 0
+      for _, message in ipairs(data.messages or {}) do
+        if message.unread == true then
+          unread = unread + 1
+        end
+      end
+    end
+    local urgent = data.urgent_count
+    if type(urgent) ~= "number" then
+      urgent = 0
+      for _, message in ipairs(data.messages or {}) do
+        local priority = tostring(message.priority or ""):lower()
+        if priority == "urgent" or priority == "critical" or priority == "high" then
+          urgent = urgent + 1
+        end
+      end
+    end
+    return unread, urgent
+  end
+
+  services.inbox = {
+    list = function(input, cb)
+      record("inbox", "list", input)
+      if maybe_error("inbox", "list", cb) then
+        return
+      end
+      if type(input) ~= "table" or input.project_id == nil or input.project_id == "" then
+        respond(cb, { kind = "invalid_input", message = "project_id is required", field = "project_id" })
+        return
+      end
+      if not project_exists(input.project_id) then
+        respond(cb, { kind = "not_found", message = "Project not found: " .. tostring(input.project_id) })
+        return
+      end
+      local data = state.inbox or { messages = {}, unread_count = 0, urgent_count = 0 }
+      local messages = {}
+      for _, message in ipairs(data.messages or {}) do
+        local copy = deep(message)
+        copy.body = nil
+        table.insert(messages, copy)
+      end
+      local unread, urgent = inbox_counts(data)
+      respond(cb, nil, {
+        messages = messages,
+        unread_count = unread,
+        urgent_count = urgent,
+      })
+    end,
+    read = function(input, cb)
+      record("inbox", "read", input)
+      if maybe_error("inbox", "read", cb) then
+        return
+      end
+      if type(input) ~= "table" or input.project_id == nil or input.id == nil then
+        respond(cb, { kind = "invalid_input", message = "project_id and id are required" })
+        return
+      end
+      if not project_exists(input.project_id) then
+        respond(cb, { kind = "not_found", message = "Project not found: " .. tostring(input.project_id) })
+        return
+      end
+      local data = state.inbox or { messages = {}, unread_count = 0, urgent_count = 0 }
+      local found = nil
+      for _, message in ipairs(data.messages or {}) do
+        if message.id == input.id then
+          found = message
+          break
+        end
+      end
+      if not found then
+        respond(cb, { kind = "not_found", message = "Message not found: " .. tostring(input.id) })
+        return
+      end
+      if found.unread == true then
+        found.unread = false
+        if type(data.unread_count) == "number" and data.unread_count > 0 then
+          data.unread_count = data.unread_count - 1
+        end
+      end
+      respond(cb, nil, { message = deep(found) })
+    end,
+    respond = function(input, cb)
+      record("inbox", "respond", input)
+      if maybe_error("inbox", "respond", cb) then
+        return
+      end
+      if type(input) ~= "table" then
+        respond(cb, { kind = "invalid_input", message = "respond input must be a table" })
+        return
+      end
+      if input.confirmed ~= true then
+        respond(cb, { kind = "confirmation_required", message = "Explicit confirmation is required" })
+        return
+      end
+      if input.project_id == nil or input.project_id == "" then
+        respond(cb, { kind = "invalid_input", message = "project_id is required", field = "project_id" })
+        return
+      end
+      if not project_exists(input.project_id) then
+        respond(cb, { kind = "not_found", message = "Project not found: " .. tostring(input.project_id) })
+        return
+      end
+      local data = state.inbox or { messages = {}, unread_count = 0, urgent_count = 0 }
+      local found = nil
+      for _, message in ipairs(data.messages or {}) do
+        if message.id == input.id then
+          found = message
+          break
+        end
+      end
+      if not found then
+        respond(cb, { kind = "not_found", message = "Message not found: " .. tostring(input.id) })
+        return
+      end
+      if found.stale == true then
+        respond(cb, { kind = "stale", message = "Message is stale" })
+        return
+      end
+      if found.decision ~= nil and found.decision ~= "" then
+        respond(cb, { kind = "duplicate_decision", message = "Decision already recorded: " .. tostring(found.decision) })
+        return
+      end
+      if input.planId ~= nil and found.planId ~= nil and input.planId ~= found.planId then
+        respond(cb, { kind = "mismatch", message = "Plan mismatch", field = "planId" })
+        return
+      end
+      if input.managerTerminal ~= nil and found.managerTerminal ~= nil
+          and input.managerTerminal ~= found.managerTerminal then
+        respond(cb, { kind = "mismatch", message = "Recipient mismatch", field = "managerTerminal" })
+        return
+      end
+      if input.revision_token ~= nil and found.revision_token ~= nil
+          and input.revision_token ~= found.revision_token then
+        respond(cb, { kind = "stale", message = "Message revision changed", field = "revision_token" })
+        return
+      end
+      local kind = tostring(found.kind or "message"):lower()
+      local valid_actions = kind == "plan" and { approve = true, revise = true, reject = true }
+        or { reply = true }
+      if not valid_actions[input.action] then
+        respond(cb, { kind = "invalid_action", message = "Action not allowed for this message" })
+        return
+      end
+      if input.action == "reply" and tostring(input.note or ""):match("^%s*$") then
+        respond(cb, { kind = "validation", message = "Reply note is required", field = "note" })
+        return
+      end
+      local decision = input.action
+      found.decision = decision
+      if found.unread == true then
+        found.unread = false
+        if type(data.unread_count) == "number" and data.unread_count > 0 then
+          data.unread_count = data.unread_count - 1
+        end
+      end
+      respond(cb, nil, { sent = true, decision = decision })
+    end,
+  }
+
+  services.dashboard = {
+    get = function(input, cb)
+      record("dashboard", "get", input)
+      if maybe_error("dashboard", "get", cb) then
+        return
+      end
+      if type(input) ~= "table" or input.project_id == nil or input.project_id == "" then
+        respond(cb, { kind = "invalid_input", message = "project_id is required", field = "project_id" })
+        return
+      end
+      if not project_exists(input.project_id) then
+        respond(cb, { kind = "not_found", message = "Project not found: " .. tostring(input.project_id) })
+        return
+      end
+      if type(state.dashboard) == "table" then
+        respond(cb, nil, deep(state.dashboard))
+        return
+      end
+      local manager = nil
+      for _, session in ipairs(state.sessions) do
+        if session.role == "manager" and session.project_id == input.project_id then
+          manager = deep(session)
+          break
+        end
+      end
+      local workers = {}
+      local needs_approval = 0
+      for _, worker in ipairs(state.workers) do
+        if worker.project_id == input.project_id then
+          table.insert(workers, deep(worker))
+          local status = tostring(worker.status or ""):lower()
+          if status == "blocked" or status == "needs approval" then
+            needs_approval = needs_approval + 1
+          end
+        end
+      end
+      respond(cb, nil, {
+        available = true,
+        manager = manager,
+        workers = workers,
+        counts = {
+          total = #workers,
+          needs_approval = needs_approval,
+        },
+      })
+    end,
+  }
+
+  services.pulls = {
+    list = function(input, cb)
+      record("pulls", "list", input)
+      if maybe_error("pulls", "list", cb) then
+        return
+      end
+      if type(input) ~= "table" or input.project_id == nil or input.project_id == "" then
+        respond(cb, { kind = "invalid_input", message = "project_id is required", field = "project_id" })
+        return
+      end
+      if not project_exists(input.project_id) then
+        respond(cb, { kind = "not_found", message = "Project not found: " .. tostring(input.project_id) })
+        return
+      end
+      respond(cb, nil, { pulls = deep(state.pulls or {}) })
+    end,
+    get = function(input, cb)
+      record("pulls", "get", input)
+      if maybe_error("pulls", "get", cb) then
+        return
+      end
+      if type(input) ~= "table" or input.project_id == nil or input.number == nil then
+        respond(cb, { kind = "invalid_input", message = "project_id and number are required" })
+        return
+      end
+      if not project_exists(input.project_id) then
+        respond(cb, { kind = "not_found", message = "Project not found: " .. tostring(input.project_id) })
+        return
+      end
+      local found = nil
+      for _, pull in ipairs(state.pulls or {}) do
+        if tostring(pull.number) == tostring(input.number) then
+          found = pull
+          break
+        end
+      end
+      if not found then
+        respond(cb, { kind = "not_found", message = "Pull request not found: " .. tostring(input.number) })
+        return
+      end
+      respond(cb, nil, { pull = deep(found) })
     end,
   }
 

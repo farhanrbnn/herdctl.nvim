@@ -109,7 +109,7 @@ test("multiple shell tabs start terminals, switch tabs, and detach on close", fu
   ws = workspace.get_state()
   h.assert_equals(ws.active_terminal_id, nil)
   h.assert_equals(api.nvim_win_get_buf(ws.area_win), ws.placeholder_buf)
-  h.assert_equals(ws.tabbar_line, "[+]  Actions")
+  h.assert_equals(ws.tabbar_line, "Inbox 0/0  Dashboard  PRs  [+]  Actions")
   h.assert_contains(table.concat(api.nvim_buf_get_lines(ws.placeholder_buf, 0, -1, false), "\n"), "new shell tab")
   detach_calls = fixtures.calls_for(calls, "sessions", "detach")
   h.assert_equals(#detach_calls, 2)

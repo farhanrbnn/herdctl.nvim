@@ -28,32 +28,57 @@ local function tab_token(desc, limit, tag_limit)
   return token
 end
 
-local function build_text(descs, limit, variant, tag_limit)
+local function build_text(descs, limit, variant, tag_limit, entries, entry_sep)
   local tokens = {}
   for _, desc in ipairs(descs) do
     table.insert(tokens, tab_token(desc, limit, tag_limit))
   end
   local text = table.concat(tokens, variant.tab)
-  if #tokens > 0 then
+  if entries and #entries > 0 then
+    local labels = {}
+    for _, entry in ipairs(entries) do
+      table.insert(labels, entry.label)
+    end
+    local entry_text = table.concat(labels, entry_sep or variant.tab)
+    if text ~= "" then
+      text = text .. variant.tab
+    end
+    text = text .. entry_text
+  end
+  if text ~= "" then
     text = text .. variant.before_plus
   end
   text = text .. "[+]" .. variant.plus_actions .. "Actions"
   return text
 end
 
-local function find_layout(descs, width, max_title)
+local function find_layout(descs, width, max_title, entries)
   local tag_limit = tab_tag_limit(width)
   for limit = max_title, 0, -1 do
     for _, variant in ipairs(VARIANTS) do
-      local text = build_text(descs, limit, variant, tag_limit)
+      local text = build_text(descs, limit, variant, tag_limit, nil, nil)
       if model.display_width(text) <= width then
-        return {
+        local layout = {
           descs = descs,
+          entries = {},
+          entry_sep = nil,
           limit = limit,
           variant = variant,
           tag_limit = tag_limit,
           text = text,
         }
+        if entries and #entries > 0 then
+          for _, sep in ipairs({ variant.tab, " " }) do
+            local candidate = build_text(descs, limit, variant, tag_limit, entries, sep)
+            if model.display_width(candidate) <= width then
+              layout.entries = entries
+              layout.entry_sep = sep
+              layout.text = candidate
+              break
+            end
+          end
+        end
+        return layout
       end
     end
   end
@@ -94,7 +119,20 @@ function M.render(ws)
     max_title = math.max(max_title, model.display_width(clipped_title))
   end
 
-  local layout = find_layout(descs, width, max_title)
+  local entries = {}
+  if ws.selected_project_id ~= nil and ws.selected_project_id ~= "" then
+    entries = {
+      {
+        label = model.inbox_summary_label(ws.inbox, ws.selected_project_id),
+        type = "inbox",
+        group = "Title",
+      },
+      { label = "Dashboard", type = "dashboard", group = "Title" },
+      { label = "PRs", type = "pulls", group = "Title" },
+    }
+  end
+
+  local layout = find_layout(descs, width, max_title, entries)
   if not layout and #descs > 0 then
     local active = nil
     for _, desc in ipairs(descs) do
@@ -109,7 +147,7 @@ function M.render(ws)
     else
       table.insert(subset, descs[1])
     end
-    layout = find_layout(subset, width, max_title)
+    layout = find_layout(subset, width, max_title, entries)
     if layout then
       for _, desc in ipairs(descs) do
         if desc ~= active and (not active or desc ~= descs[1]) then
@@ -129,7 +167,7 @@ function M.render(ws)
             table.sort(candidate, function(a, b)
               return a.index < b.index
             end)
-            local candidate_layout = find_layout(candidate, width, max_title)
+            local candidate_layout = find_layout(candidate, width, max_title, entries)
             if candidate_layout then
               subset = candidate
               layout = candidate_layout
@@ -137,13 +175,15 @@ function M.render(ws)
           end
         end
       end
-      layout = find_layout(subset, width, max_title)
+      layout = find_layout(subset, width, max_title, entries)
     end
   end
 
   if not layout then
     layout = {
       descs = {},
+      entries = {},
+      entry_sep = nil,
       limit = 0,
       variant = VARIANTS[4],
       tag_limit = 0,
@@ -190,6 +230,8 @@ function M.render(ws)
       append(layout.fallback_text, { type = "actions" }, "Title")
     end
   else
+    local layout_entries = layout.entries or {}
+    local entry_sep = layout.entry_sep or variant.tab
     for position, desc in ipairs(layout.descs) do
       if position > 1 then
         append(variant.tab, nil, nil)
@@ -199,7 +241,20 @@ function M.render(ws)
         id = desc.id,
       }, desc.active and "Visual" or "Comment")
     end
-    if #layout.descs > 0 then
+    if #layout_entries > 0 then
+      if #layout.descs > 0 then
+        append(variant.tab, nil, nil)
+      end
+      for position, entry in ipairs(layout_entries) do
+        if position > 1 then
+          append(entry_sep, nil, nil)
+        end
+        append(entry.label, {
+          type = entry.type,
+        }, entry.group or "Title")
+      end
+    end
+    if #layout.descs > 0 or #layout_entries > 0 then
       append(variant.before_plus, nil, nil)
     end
     append("[+]", { type = "new_shell" }, "Function")
@@ -240,13 +295,17 @@ function M.span_at_cursor(ws)
   return spans[#spans]
 end
 
-function M.actions_span(ws)
-  for _, span in ipairs(ws.tabbar_spans or {}) do
-    if span.type == "actions" then
+function M.entry_span(ws, kind)
+  for _, span in ipairs((ws and ws.tabbar_spans) or {}) do
+    if span.type == kind then
       return span
     end
   end
   return nil
+end
+
+function M.actions_span(ws)
+  return M.entry_span(ws, "actions")
 end
 
 return M

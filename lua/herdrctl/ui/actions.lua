@@ -247,6 +247,42 @@ function Menu:_compute()
         end)
       end,
     },
+    {
+      label = project and model.inbox_summary_label(ws.inbox, ws.selected_project_id) or "Inbox",
+      disabled = project == nil,
+      action = function(menu)
+        if not project then
+          return
+        end
+        menu:run_external(function()
+          workspace().open_inbox()
+        end)
+      end,
+    },
+    {
+      label = "Dashboard",
+      disabled = project == nil,
+      action = function(menu)
+        if not project then
+          return
+        end
+        menu:run_external(function()
+          workspace().open_dashboard()
+        end)
+      end,
+    },
+    {
+      label = "PRs",
+      disabled = project == nil,
+      action = function(menu)
+        if not project then
+          return
+        end
+        menu:run_external(function()
+          workspace().open_pulls()
+        end)
+      end,
+    },
   }
   return string.format("Actions - %s on %s", project_name, machine_name), items
 end

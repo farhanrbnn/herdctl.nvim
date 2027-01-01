@@ -10,6 +10,9 @@ test("setup registers commands and makes no Herdr calls without opt-in", functio
   require("herdrctl").setup({ services = services, notify_errors = false })
   h.assert_equals(vim.fn.exists(":Herdr"), 2)
   h.assert_equals(vim.fn.exists(":HerdrClose"), 2)
+  h.assert_equals(vim.fn.exists(":HerdrInbox"), 2)
+  h.assert_equals(vim.fn.exists(":HerdrDashboard"), 2)
+  h.assert_equals(vim.fn.exists(":HerdrPRs"), 2)
   h.assert_false(require("herdrctl.ui.workspace").is_open())
   h.wait_pending(120)
   h.assert_equals(#calls, 0, "setup must not call backend or hc")
@@ -179,7 +182,7 @@ test("health check reports activation, hc, and backend services", function()
   h.assert_true(find_any(events.ok, "Neovim"))
   h.assert_true(find_any(events.info, "opt-in"))
   h.assert_true(find_any(events.ok, "/fake/bin/hc"))
-  for _, name in ipairs({ "machines", "agents", "projects", "sessions" }) do
+  for _, name in ipairs({ "machines", "agents", "projects", "sessions", "inbox", "dashboard", "pulls" }) do
     h.assert_true(find_any(events.ok, "'" .. name .. "'"), "health should report service " .. name)
   end
   h.assert_equals(#events.error, 0)
@@ -194,7 +197,15 @@ test("health check reports activation, hc, and backend services", function()
 
   require("herdrctl.config").setup({
     auto_open = false,
-    services = { machines = false, agents = false, projects = false, sessions = false },
+    services = {
+      machines = false,
+      agents = false,
+      projects = false,
+      sessions = false,
+      inbox = false,
+      dashboard = false,
+      pulls = false,
+    },
   })
   events = new_events()
   health.check({
@@ -202,8 +213,11 @@ test("health check reports activation, hc, and backend services", function()
     executable = function() return 1 end,
     exepath = function() return "/fake/hc" end,
   })
-  h.assert_equals(#events.error, 4)
+  h.assert_equals(#events.error, 7)
   h.assert_true(find_any(events.error, "machines"))
+  h.assert_true(find_any(events.error, "inbox"))
+  h.assert_true(find_any(events.error, "dashboard"))
+  h.assert_true(find_any(events.error, "pulls"))
 
   require("herdrctl.config").setup({
     auto_open = false,
@@ -212,6 +226,9 @@ test("health check reports activation, hc, and backend services", function()
       agents = { detect = function() end },
       projects = {},
       sessions = {},
+      inbox = { list = function() end },
+      dashboard = {},
+      pulls = {},
     },
   })
   events = new_events()
@@ -222,5 +239,8 @@ test("health check reports activation, hc, and backend services", function()
   })
   h.assert_true(find_any(events.warn, "machines"))
   h.assert_true(find_any(events.warn, "projects"))
+  h.assert_true(find_any(events.warn, "inbox"))
+  h.assert_true(find_any(events.warn, "dashboard"))
+  h.assert_true(find_any(events.warn, "pulls"))
   h.assert_equals(#events.error, 0)
 end)

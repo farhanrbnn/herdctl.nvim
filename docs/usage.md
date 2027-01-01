@@ -1,8 +1,8 @@
 # herdrctl.nvim usage guide
 
-This guide covers installation, the first session, every merged MVP feature,
-configuration, persistence, troubleshooting, and the backend service
-reference. For a quick overview, see [README](../README.md); for Vim help, see
+This guide covers installation, the first session, every implemented feature
+(including project Inbox, Dashboard, and PRs), configuration, persistence,
+troubleshooting, and the backend service reference. For a quick overview, see [README](../README.md); for Vim help, see
 [doc/herdrctl.nvim.txt](../doc/herdrctl.nvim.txt) (`:help herdrctl`).
 
 The GitHub repository is `farhanrbnn/herdctl.nvim`; the Lua module is
@@ -15,6 +15,9 @@ the repository uses `herdctl.nvim`, while the module and commands use
 - Neovim >= 0.10 (developed and tested on 0.12).
 - Herdr Core with `hc` on `PATH` when the workspace loads backend data. Plain
   `nvim` startup never invokes `hc`.
+- An authenticated GitHub CLI (`gh`) on the machine for the read-only PRs view
+  (the project repository's authenticated `gh` is used only when you open or
+  refresh PRs). Plain `nvim` startup never invokes `gh`.
 - lazy.nvim / LazyVim for the setup below. The plugin has no external Lua
   dependencies; UI and backend services are bundled in this repository.
 
@@ -39,16 +42,21 @@ merge the table into an existing spec file, then run `:Lazy sync` in Neovim
 return {
   {
     "farhanrbnn/herdctl.nvim",
-    lazy = false, -- setup registers :Herdr/:HerdrClose and checks HERDR_NVIM
+    lazy = false, -- setup registers commands and checks HERDR_NVIM
     opts = {
       -- explorer_width = 40,
       -- notify_errors = true,
       -- auto_insert_terminal = true,
       -- transient_timeout_ms = 4000,
+      -- inbox_refresh_ms = 30000, -- workspace-active inbox summary; 0 disables
       -- keys = {
       --   explorer = { actions = "p" },
       --   tabbar = { actions = "p" },
       --   terminal = { actions = "p" }, -- normal mode only
+      -- },
+      -- services = {
+      --   machines = ..., projects = ..., agents = ..., sessions = ...,
+      --   inbox = ..., dashboard = ..., pulls = ...,
       -- },
     },
     config = function(_, opts)
@@ -78,10 +86,11 @@ return {
 }
 ```
 
-`setup()` only merges options, registers `:Herdr` and `:HerdrClose`, and
-installs the opt-in auto-open hook. It does not call `hc`, start processes,
-create global mappings, or alter existing LazyVim/OpenCode mappings. All
-workspace mappings are buffer-local to plugin buffers.
+`setup()` only merges options, registers `:Herdr`, `:HerdrClose`,
+`:HerdrInbox`, `:HerdrDashboard`, and `:HerdrPRs`, and installs the opt-in
+auto-open hook. It does not call `hc`/`gh`, start processes, create global
+mappings, or alter existing LazyVim/OpenCode mappings. All workspace mappings
+are buffer-local to plugin buffers.
 
 Lazy.nvim generates help tags for installed plugins; if `:help herdrctl` is
 not found in a manual checkout, run `:helptags <plugin-dir>/doc`.
@@ -124,11 +133,14 @@ HNVIM_NVIM=/opt/homebrew/bin/nvim hnvim .
 
 | Invocation | Behavior |
 | --- | --- |
-| `nvim .` | Ordinary editor. No Herdr or `hc` calls during startup/editing; mappings and editor state untouched. Commands `:Herdr`/`:HerdrClose` exist as explicit opt-ins. |
+| `nvim .` | Ordinary editor. No Herdr/`hc`/`gh` calls during startup/editing; mappings and editor state untouched. Commands `:Herdr`, `:HerdrClose`, `:HerdrInbox`, `:HerdrDashboard`, and `:HerdrPRs` exist as explicit opt-ins. |
 | `hnvim .` | Sets `HERDR_NVIM=1`; the plugin auto-opens the workspace after startup for the requested project path. A file argument resolves to its parent directory; relative paths resolve from Neovim's cwd; existing requested paths are resolved to real paths for matching. No argument uses cwd. |
 | `HERDR_NVIM=1 nvim ...` | Same opt-in behavior without the wrapper script, using `vim.fn.argv()`. |
 | `:Herdr [path]` | Open or focus the singleton workspace tabpage for `path` (default cwd). Reuses an existing workspace tabpage. |
 | `:HerdrClose` | Close the workspace and restore the editor tabpage, window layout, buffers, and cursors. Detaches open terminal attachments; never kills persistent Herdr sessions. |
+| `:HerdrInbox` | Open or focus the workspace and open the selected project's Inbox. |
+| `:HerdrDashboard` | Open or focus the workspace and open the selected project's Dashboard. |
+| `:HerdrPRs` | Open or focus the workspace and open the selected project's read-only PRs view. |
 
 `auto_open` overrides the environment check: `nil` follows `HERDR_NVIM=1`,
 `true` forces auto-open, and `false` disables environment auto-open.
@@ -164,7 +176,14 @@ HNVIM_NVIM=/opt/homebrew/bin/nvim hnvim .
    session remains). In terminal normal mode press `p` for Actions (attach
    session, status details, switch context, and so on); terminal input keys are
    untouched.
-5. Return to editing: press `q` in the sidebar or run `:HerdrClose`. The
+5. Review project management views: activate the top-right `Inbox`,
+   `Dashboard`, or `PRs` entries when they fit, use the compact Actions (`p`)
+   fallback, or run `:HerdrInbox`, `:HerdrDashboard`, `:HerdrPRs`. Inbox shows
+   unread/urgent counts, opens message details, and sends explicit confirmed
+   replies/plan decisions; Dashboard shows manager/workers and attaches by
+   live address; PRs lists/inspects worker and non-worker PRs read-only. See
+   [Inbox, Dashboard, and PRs](#inbox-dashboard-and-prs).
+6. Return to editing: press `q` in the sidebar or run `:HerdrClose`. The
    workspace tabpage closes and the original editor tab, layout, and cursor
    state return. Re-run `hnvim .`/`:Herdr` later; persistent sessions remain
    available from Actions (`p`) → **Attach session** (all machine sessions,
@@ -182,9 +201,14 @@ transient/action overlays:
   permanent status/error section are gone. Every row is either the project
   title, the machine label, or a two-line agent row.
 - **Tab bar (right, top, one line):** open terminal tabs `[n] title`, active
-  tab marked `*`, `[+]`, and a visible `Actions` entry. It adapts to width:
-  `[+]` and `Actions` always stay visible, the active tab is prioritized, and
-  titles/tabs are clipped/hidden as space requires.
+  tab marked `*`, clickable top-right project entries (`Inbox <unread>/<urgent>`,
+  `Dashboard`, `PRs`) when a project is selected and space allows, `[+]`, and a
+  visible `Actions` entry. It adapts to width: `[+]` and `Actions` always stay
+  visible (with `Actions` last), the active tab is prioritized, titles/tabs
+  clip/hide first, and top-right entries collapse into the compact Actions
+  menu fallback when they do not fit. `Inbox ?` indicates unavailable/failed
+  summary counts; `Inbox ...` indicates loading. Entries are clickable with
+  the mouse or cursor + `<CR>`.
 - **Terminal area (right, bottom):** the active native terminal buffer
   attached with `hc attach`, or a placeholder when no tab is open.
 - **Transient toast:** a single-line, non-focusable rounded float anchored to
@@ -227,14 +251,21 @@ Empty states are short and specific:
   `Press p for Actions`.
 
 Data refreshes on open, machine/project selection, actions, and `r`; there is
-no background poller. Switching project/machine clears old rows immediately and
-ignores delayed responses from the previous context.
+no background agent/status poller (only the lightweight Inbox summary refresh
+runs while the workspace tab is active: suspended on other tabs, stopped on
+close). Switching
+project/machine clears old rows immediately and ignores delayed responses from
+the previous context.
 
 ### Tab bar and active context tags
 
 The tab bar keeps `Actions` visible at narrow widths by shortening or dropping
-tab titles first and preserving the active tab. The active attachment displays
-one compact context tag when it differs from the current selection:
+tab titles first and preserving the active tab. With room (for example no
+tabs at 80 columns, or at wider layouts), it shows clickable top-right
+`Inbox <unread>/<urgent>`, `Dashboard`, and `PRs` entries before `[+] Actions`;
+when space is insufficient those entries move to the Actions menu fallback.
+The active attachment displays one compact context tag when it differs from
+the current selection:
 
 - `@<machine label>` when attached on a different machine than the selected
   machine (for example `@prod` or `@Local`).
@@ -298,6 +329,9 @@ Actions menu at either width (floating rounded window, title
   Status details
   Help                  ?
   Copy worker workflow
+  Inbox
+  Dashboard
+  PRs
 ```
 
 ### Actions menu
@@ -325,6 +359,10 @@ Root entries:
 - **Open shell** — creates and attaches a persistent shell tab.
 - **Status details** — opens the read-only Close-only details dialog.
 - **Help** — opens the key reference.
+- **Inbox**, **Dashboard**, **PRs** — compact fallback entries for the
+  top-right views; disabled without a selected project. The Inbox label shows
+  `unread/urgent` counts when a summary is loaded. See
+  [Inbox, Dashboard, and PRs](#inbox-dashboard-and-prs).
 - **Copy worker workflow** — requires a selected project (disabled otherwise).
   Calls `projects.worker_workflow({ project_id })` and copies the returned
   workflow text after checking clipboard provider availability and the actual
@@ -361,7 +399,7 @@ Root entries:
 
 | Key | Action |
 | --- | --- |
-| `<CR>` | Open the tab under the cursor, `[+]` new shell, or the `Actions` entry |
+| `<CR>` | Open the tab/entry under the cursor: terminal tab, `[+]` new shell, `Inbox`, `Dashboard`, `PRs`, or `Actions` |
 | `p` | Open the Actions menu |
 | `<Tab>` / `<S-Tab>` | Switch active terminal tab |
 | `<C-h>` | Focus sidebar |
@@ -744,7 +782,8 @@ project ID or role (such as `backend`, `frontend`, or `qa`). Compact rows with
 absent/empty labels returned by that filtered query are trusted on the
 strength of the `hc ls --label` filter; this does not mean arbitrary unlabeled
 terminals are adopted. Finished terminals are ignored. Label every manager and
-worker for reliability. Background status polling is not implemented: press
+worker for reliability. Background agent/status polling is not implemented
+(only the active-workspace Inbox summary uses `inbox_refresh_ms`): press
 `r` to refresh manager/worker state.
 
 ## Worker discovery and label limitations
@@ -879,6 +918,141 @@ interrupt, or replace a live session to fix discovery. There is no automatic
 migration of existing background jobs, and no automatic service start,
 repository policy-file edit, deployment, or merge.
 
+## Inbox, Dashboard, and PRs
+
+The project management views open from the clickable top-right tab bar
+entries, the compact Actions (`p`) fallback entries, or `:HerdrInbox`,
+`:HerdrDashboard`, and `:HerdrPRs`. Each is a floating keyboard-first view
+that reflects the currently selected project (local or SSH); project/machine
+changes close the view and refresh context, while stale callbacks are ignored.
+Opening refreshes data, manual `r` refreshes or retries, and loading, empty,
+failure, and retry states are shown explicitly. Unavailable actions are
+disabled. Focus returns to the originating window on close, and resizing
+keeps the floating window within editor bounds.
+
+### Inbox
+
+`Inbox` reads the selected repository's Git common directory `herdr-inbox`
+Markdown messages (including linked worktrees and existing `HERDR_INBOX`
+headers; implemented by the backend service contract) via
+`inbox.list({ project_id })`. The list shows `Unread: N · Urgent: M` counts
+and each message's kind (`plan`, `blocker`, `report`, ...), title, priority,
+unread/urgent/stale/decision flags, and plan ID when present. Urgent counts
+cover `urgent`/`critical`/`high` priority messages, distinct from routine
+`action` plans; unread counts are independent. The top entry shows
+`Inbox <unread>/<urgent>` while the workspace tab is active.
+
+Keys in the list: `j`/`k` (or arrows) move, `<CR>` opens details, `r`
+refreshes, `q`/`<Esc>` closes. Details call `inbox.read({ project_id, id })`
+and show title, id, kind, plan, priority/urgent, read/stale/decision state,
+recipient (`managerTerminal`), revision token, and body. Reading updates the
+local unread count; read and decision state are persisted separately by the
+backend.
+
+Details keys: `r` re-reads the current message; `q`/`<Esc>` returns to the
+list; for available plan messages `a` approves, `v` requests revision, and `x`
+rejects; for non-plan messages `p` replies. Actions are disabled for stale
+messages (including superseded plans), messages with an existing decision,
+missing recipient/revision identity, or after a failed send until refreshed.
+Plans accept an optional note; replies require a non-empty note (blank
+replies are rejected before preview/send).
+
+Compose keys: `e` or `<CR>` edits the note inline (`<Esc>` commits);
+`s`/`<C-s>` builds the preview. Preview shows the exact message id, plan,
+recipient, revision token, and response text:
+
+```text
+[HERDR INBOX ACTION] message=<id> plan=<planId> action=<action>
+Tech Lead note: <note>
+```
+
+(The `Tech Lead note:` line is omitted when a plan action's optional note is
+blank.) No backend call is made until you explicitly confirm with `s`/`<C-s>`
+or `<CR>` in the preview; `q`/`<Esc>` cancels back to details without sending.
+Confirmation calls
+`inbox.respond({ project_id, id, planId, managerTerminal, revision_token,
+action, note, confirmed = true })`; the backend revalidates the current
+revision and live project manager before sending the exact Herdr action via
+`hc send`. Before sending, the frontend rechecks message id/plan/recipient/
+revision, stale/decision flags, and reply note. Stale, mismatched, already
+decided, or repeated confirms are blocked with an error; failures never
+auto-send, force delivery, or silently retry. Delivery outcomes are
+distinguished accurately:
+
+- **Delivered / already delivered with `state_error`:** if the backend returns
+  `err.kind = "state_error"` after delivery or a duplicate with
+  `sent = true`, `delivered = true`, `uncertain = false`, and `decision`, the
+  view reports `Delivered to <recipient> (decision: ...)` or `Already
+  delivered to <recipient> (decision: ...)`, keeps the action blocked, and
+  never encourages retry. If inbox state persistence failed (explicit
+  `persistence_failed`/`persisted` fields, persistence message, or a
+  non-duplicate `state_error`), a warning states the persistence failure and
+  says not to retry. The delivered/already block remains across details and
+  `r` re-reads.
+- **Uncertain delivery:** `uncertain = true` (including
+  `uncertain_delivery` with `sent = false, uncertain = true`), uncertain send
+  kinds, or timeouts without a definitive failure block actions and instruct
+  checking the manager terminal (`managerTerminal`) before any further action;
+  there is no automatic retry and no retry encouragement.
+- **Malformed or missing success payload:** responses without a confirmed
+  success or a definitive failure never claim that nothing was sent; they are
+  treated as uncertain, keep actions blocked, and instruct checking the
+  manager terminal before any further action.
+- **Definitive failed send:** only explicit failure (`sent = false`,
+  `uncertain = false`/definitive failure, or a definitive error such as
+  `send_failed`) reports `Send failed and nothing was sent; refresh (r) before
+  trying again.` and requires a manual refresh before a new explicit
+  preview+confirm.
+
+Backend guards duplicate and uncertain decisions across restarts; successful
+sends close the view and show a transient confirmation.
+
+### Dashboard
+
+`Dashboard` calls `dashboard.get({ project_id })` and shows the selected
+project's manager, worker totals (`counts.total`), needs-approval count
+(`counts.needs_approval`, counting workers only), aggregated roles and models,
+each agent's normalized work state (for example `blocked` displays as
+`needs approval` through `ui/model.lua`), live address, and who needs
+approval. Unavailable data (`available = false`) shows `Dashboard unavailable`
+with its reason; missing payloads show `Dashboard data unknown`; an available
+empty worker list shows zero workers (`Workers: 0 total · 0 needs approval`,
+`No workers`) rather than unavailable/unknown.
+
+Keys: `j`/`k` (or arrows) select the manager/worker, `<CR>` attaches the
+selected agent by its live terminal address through the existing
+address/dedupe path (reopening focuses an existing tab instead of duplicating;
+entries without an address disable attach and show why), `r` refreshes, and
+`q`/`<Esc>` closes.
+
+### PRs
+
+`PRs` uses the project repository's authenticated GitHub CLI through
+`pulls.list({ project_id })` and `pulls.get({ project_id, number })`; all
+GitHub operations are read-only (no review/comment/merge mutations). The list
+identifies worker PRs from Herdr markers (`worker`/`assignment` fields, the
+established `<!-- herdr-pr project=<registry-id> worker=<role>
+assignment=<id> -->` marker, `HERDR_PR` JSON markers, or body/branch/title
+`herdr.worker-role=...` / `herdr.assignment=...` text) and shows number,
+title, worker/assignment marker, state, draft flag, and branches. `<CR>` inspects a PR: description, author,
+branches, state/draft, review decision, worker/assignment, checks
+(`name`, `status`, `conclusion`), and the full URL.
+
+Keys: `j`/`k` (or arrows) select, `<CR>` opens details, `r` refreshes/retries,
+`q`/`<Esc>` backs out of details or closes the list.
+
+### Watcher and startup behavior
+
+A lightweight inbox summary watcher calls `inbox.list({ project_id })` on
+`inbox_refresh_ms` (default 30000; `0` disables) to update top-right/Actions
+counts only while the workspace tab is open, active (foreground), and a
+project is selected. Switching to an editor or other tab suspends periodic
+backend calls and its timer; returning to the workspace tab resumes the timer
+and refresh. It stops and closes its timer fully on `:HerdrClose`, workspace
+close, or external tab close. It never runs in a plain `nvim` session.
+Settings/features do not start services, launch agents, send messages, or run
+GitHub mutations.
+
 ## Shells, terminal tabs, and persistence
 
 Press `t` in the sidebar or tab bar (or Actions → **Open shell**) to create a
@@ -937,7 +1111,9 @@ require("herdrctl").setup({
   notify_errors = true,         -- vim.notify at ERROR level on errors
   auto_insert_terminal = true,  -- enter terminal mode when focusing a tab
   transient_timeout_ms = 4000,  -- transient toast duration near terminal (0 = stay)
-  services = nil,               -- inject { machines, projects, agents, sessions }
+  inbox_refresh_ms = 30000,     -- workspace-active inbox summary refresh (0 disables)
+  services = nil,               -- inject { machines, projects, agents, sessions,
+                                --          inbox, dashboard, pulls }
   keys = {                      -- deep-merged into defaults; buffer-local
     explorer = { actions = "p", new_shell = "t" },
     -- tabbar = {...}, terminal = {...}
@@ -1000,6 +1176,19 @@ fsync, rename, mode `0600`):
   `storage_corrupt` error naming the file, and the existing file is preserved
   for inspection/repair. Back up or fix/remove it manually before retrying.
 
+Inbox read state and decision state are persisted separately by the Inbox
+backend (the frontend never treats one as the other; `inbox.read` and
+`inbox.respond` update their own state). No Inbox message or decision is sent
+automatically; responses use explicit confirmed `inbox.respond` calls and the
+backend revalidates the revision and live project manager before `hc send`.
+The backend also guards duplicate and uncertain decisions across restarts;
+`state_error` after delivery/duplicate (`sent=true, delivered=true,
+uncertain=false, decision`) is displayed as delivered or already delivered
+(including a warning if persistence failed) and stays blocked; uncertain
+delivery instructs checking the manager terminal before any further action,
+and only definitive failures report nothing sent. Dashboard and PRs views do
+not write state; GitHub operations are read-only.
+
 Persistent terminals are owned by Herdr, not Neovim: manager, worker, and
 shell sessions are created with background/outlive flags and labels. Neovim
 only runs attachment clients (`hc attach`) in terminal buffers. Closing tabs,
@@ -1026,7 +1215,8 @@ services). It reports:
 - Whether `hc` is on `PATH` and its resolved path. This check uses `PATH`
   only; it does not read `HERDRCTL_HC_PATH`.
 - Whether each bundled backend service module exists and exposes its expected
-  methods (`machines`, `agents`, `projects`, `sessions`).
+  methods (`machines`, `agents`, `projects`, `sessions`, `inbox`, `dashboard`,
+  `pulls`).
 - Whether the workspace is currently open.
 
 Common issues:
@@ -1045,7 +1235,10 @@ Common issues:
 | Manager not found / duplicate manager concern | Ensure the manager terminal is live and labelled `herdr.project=<plugin registry project-id>` plus exact `herdr.role=manager` (and optional kind/agent labels). Discovery queries those exact labels: when returned label metadata is present/nonempty, both are verified and other project IDs/roles are skipped; compact rows with absent/empty labels from that filtered query are trusted. Finished terminals are ignored. `projects.workers` result `manager` is authoritative in the sidebar; compact manager sessions are a fallback. `projects.launch_manager` reconnects to a matching live manager; relaunch/refresh with `r`. Live sessions for the selected machine can always be attached directly from Actions → **Attach session**. |
 | Worker missing from Agents | Confirm the worker is live (not finished) and labelled `herdr.project=<project-id>` plus exact `herdr.role=worker` (and optional `herdr.worker-role=backend|frontend|qa`); project id is the generated id in `projects.json`, not the name. When returned label metadata is nonempty the backend verifies it and rejects conflicting project IDs/roles; compact rows with absent/empty labels from the filtered query are trusted, while sidebar records with conflicting explicit project IDs are discarded. The second agent line shows `status · role · agent [· model]` when available (missing metadata is omitted); see [Worker discovery and label limitations](#worker-discovery-and-label-limitations). Missing row means Herdr/hc is not returning a live terminal with the expected labels/address after `r`; verify with `hc ls --json --label herdr.project=<id> --label herdr.role=worker`, then press `r` or reselect the project. Do not relabel or replace live sessions; the plugin does not spawn workers itself. |
 | Copy worker workflow unavailable / failed | Ensure a project is selected (the Actions entry is disabled without one) and that the backend implements `projects.worker_workflow({ project_id })`; a missing method reports `backend_unavailable`. If `has("clipboard")` is 0 or clipboard writes fail, the workflow is placed in the unnamed Vim register with a warning; paste it in the manager terminal with `<C-\><C-n>""pi`. If every write fails, the error kind is `clipboard_failed`. Errors stay transient and in Actions → **Status details**. The action only copies text for explicit manual paste into an existing manager; it never reads clipboard contents or auto-sends into reconnected sessions. |
-| Status looks stale | The workspace does not poll; press `r` (refresh) or switch project/machine. Terminal exit updates the active tab status automatically. SSH login completions require retry/refresh. |
+| Inbox unavailable / stale / decided / delivered / uncertain / send failed | Inbox requires a selected project and backend `inbox` methods (`list`, `read`, `respond`); missing methods show `backend_unavailable` with retry (`r`). Stale/superseded messages, existing decisions, mismatched revision/recipient/plan, blank replies, and repeated confirms are blocked. `err.kind=state_error` with `sent=true, delivered=true, uncertain=false, decision` shows Delivered or Already delivered + decision, warns if inbox state persistence failed, and stays blocked without retry encouragement. Uncertain delivery (`uncertain_delivery` with `sent=false, uncertain=true`, timeouts, malformed/missing success payloads) blocks and instructs checking the manager terminal before any further action; malformed payloads never claim nothing was sent. Only explicit definitive failures report nothing was sent and require refresh (`r`) before a new preview+confirm. Backend revalidates the live manager/revision and guards duplicate/uncertain decisions across restarts; no auto-retry. The watcher runs only while the workspace tab is active (`inbox_refresh_ms`; 0 disables), suspends outside the workspace tab, resumes on re-entry, and stops on close. |
+| Dashboard unavailable / unknown / zero / attach unavailable | `Dashboard unavailable` means backend `available = false` (often offline/unsupported project) and is distinct from `Dashboard data unknown` (missing payload) and an available `Workers: 0 total · 0 needs approval` list. Attach requires the selected manager/worker to have a live terminal address; otherwise attach is disabled. Press `r` to refresh. |
+| PRs failed / empty / not worker-marked | PRs require the authenticated GitHub CLI (`gh`) for the project repository and backend `pulls.list`/`pulls.get`; it is read-only and never mutates PRs. `gh` auth/offline errors show kind/message/Hint/Run with `r` retry. A PR is flagged `[worker]` only from Herdr markers (`worker`/`assignment` fields, `<!-- herdr-pr project=<id> worker=<role> assignment=<id> -->`, `HERDR_PR` JSON, or body/branch/title `herdr.worker-role`/`herdr.assignment` markers); worker detection does not change GitHub data. |
+| Status looks stale | The workspace does not poll agent status; press `r` (refresh) or switch project/machine. Only the lightweight Inbox summary refreshes while the workspace tab is active (suspended on other tabs, stopped on close). Terminal exit updates the active tab status automatically. SSH login completions require retry/refresh. |
 | Terminal tab exited / attachment lost | The local `hc attach` client or command ended; Status details shows the active tab status (`exited` / `exit N`). Close with `x` and create a new shell (`t`), or reattach the persistent session from Actions → **Attach session**; the Herdr session itself is not killed by the plugin. |
 | Malformed JSON / `invalid_output`, `hc_failed`, `timeout` | Check `hc --help`/version and run the failing `hc` command manually; ensure the installed `hc` supports the flags/json used by backend services. Retry with `r`; errors never crash the workspace and full details stay in Actions → **Status details**. |
 | `:help herdrctl` not found | The repository is `herdctl.nvim` but the help tag is `herdrctl`; ensure the plugin `doc/` directory is on `runtimepath`, or run `:helptags <plugin-dir>/doc`. |
@@ -1055,8 +1248,9 @@ Common issues:
 
 The frontend talks to services through
 `lua/herdrctl/ui/backend.lua`, which default-loads
-`lua/herdrctl/services/{machines,projects,agents,sessions}.lua` (with shared
-helpers in `lua/herdrctl/core/**`) or uses `opts.services` injection.
+`lua/herdrctl/services/{machines,projects,agents,sessions,inbox,dashboard,pulls}.lua`
+(with shared helpers in `lua/herdrctl/core/**`) or uses `opts.services`
+injection.
 
 Contract:
 
@@ -1086,6 +1280,12 @@ Contract:
 | `sessions.attach_info` | `{ id }` | `{ session = session, attach = { argv, command, detach_key = "ctrl+\\", persistent = true, id } }` from `hc get`. |
 | `sessions.close` | `{ id }` | `{ id, closed = true, detached = true, killed = false, persistent = true }`; no `hc` CLI call, never kills. |
 | `sessions.detach` | `{ id }` | `{ id, detached = true, killed = false, persistent = true }`; no `hc` CLI call, never kills. |
+| `inbox.list` | `{ project_id }` | `{ messages, unread_count, urgent_count }` from the selected repository's Git common dir `herdr-inbox` Markdown messages (including linked worktrees and `HERDR_INBOX` headers). Message fields: `id, planId, kind, title, priority, createdAt, managerTerminal, unread, stale, decision, revision_token` (list omits body). `urgent_count` counts urgent/critical/high priority messages (not routine action plans); `unread_count` is independent. Backend persists read and decision state separately. |
+| `inbox.read` | `{ project_id, id }` | `{ message }` including `body` and current opaque `revision_token`; marks/records read state separately from decisions. |
+| `inbox.respond` | `{ project_id, id, planId, managerTerminal, revision_token, action, note, confirmed = true }` | `{ sent = true, decision }` after revalidating live project manager identity, revision/content, stale/decided flags, and action validity. Plans allow `approve`/`revise`/`reject` with optional note; non-plans allow `reply` with required non-empty note. Wire text: `[HERDR INBOX ACTION] message=<id> plan=<planId> action=<action>` plus optional newline `Tech Lead note: <note>`, sent to the exact manager via `hc send`. Bad state errors may return `cb(err, nil)` with `kind=state_error` and `sent=true, delivered=true, uncertain=false, decision` after delivery or duplicate (optional duplicate/persistence flags), which the frontend shows as Delivered/Already delivered, warns on persistence failure, and keeps blocked without encouraging retry. Uncertain delivery uses `uncertain=true` (including `kind=uncertain_delivery, sent=false, uncertain=true`) or timeouts; malformed/missing success payloads are treated as uncertain, never as "nothing sent"; only explicit definitive failures report nothing sent. Backend guards duplicate/uncertain decisions across restarts; no forced delivery or silent retries. `decision` is nil or an action string; `stale` also covers superseded plans. |
+| `dashboard.get` | `{ project_id }` | `{ manager?, workers, counts, available }` using existing agent/session records. `counts.total` and `counts.needs_approval` count workers only. `available = false` reports unavailable (distinct from `available = true` with zero workers); missing/unknown payloads are reported as unknown by the frontend. |
+| `pulls.list` | `{ project_id }` | `{ pulls }` read-only via authenticated `gh` in the project repository. Pull fields: `number, title, url, state, isDraft, author` (string), `baseRefName, headRefName, reviewDecision, worker, assignment, body, checks` (`{ name, status, conclusion }`). Backend recognizes `<!-- herdr-pr project=<registry-id> worker=<role> assignment=<id> -->` markers and `HERDR_PR` JSON in addition to raw `worker`/`assignment`; frontend parses the same markers as fallback. |
+| `pulls.get` | `{ project_id, number }` | `{ pull }` read-only detail for one PR; same fields as list. |
 
 Session records normalize `id`/`address`, `machine_id`, `name`, `title`,
 `agent`, `agent_kind`, `model`, `role`, `worker_role` (workers, from
@@ -1119,7 +1319,9 @@ Frontend mocks live in `tests/frontend/**`.
 ## Tests and checks
 
 Both suites run headless with isolated fixtures and do not call live Herdr
-services or SSH:
+services, real Inbox data, SSH, GitHub, or the system clipboard (frontend
+tests install clipboard isolation before tests run; fake `hc`/`gh` fixtures
+only):
 
 ```sh
 nvim --headless -u NONE -l tests/backend/run.lua
@@ -1135,7 +1337,8 @@ sh -n tests/backend/fake_hc.sh
 ```
 
 Backend tests cover the `hc` adapter, machines, agents, projects, sessions,
-storage, and the shared service contract; frontend tests cover opt-in
+storage, and the shared service contract (Inbox/Dashboard/PRs backend modules
+use isolated fake `hc`/`gh` fixtures only); frontend tests cover opt-in
 startup/no-Herdr startup, mapping/editor preservation, project sidebar layout
 and empty states, row scope and authoritative manager rows, stale-response
 guards across project/machine switches (including no project), Actions menu
@@ -1158,14 +1361,25 @@ auto-send, disabled without project, backend errors/missing service, stale
 responses), sidebar role/agent/model/status display with
 missing metadata and `r` refresh, attachment by worker address with distinct
 tabs, reopening existing tabs, detach-only closing, project scoping/switching
-and reopen persistence, terminal tabs/detach/reopen, long names/resizing at
-80/120/narrow widths, rendered layouts, and health.
+and reopen persistence, Inbox top-entry/Actions counts and watcher stop on
+close, Inbox list/detail read counts, approve/revise/reject/reply previews and
+explicit confirmation, optional/required note validation, cancellation,
+stale/decided/mismatch/uncertain-send blocking and no auto retry (including
+state_error delivered/already-delivered payloads, persistence warnings,
+uncertain_delivery, malformed/missing success payloads, definitive failed
+results), inbox watcher suspend outside active workspace tab/resume on
+re-entry/stop on close, loading/empty/failure/retry and stale callbacks,
+Dashboard manager/totals/roles/models/
+needs-approval/attach-by-address dedupe and unavailable/unknown/zero states,
+PRs worker marker detection/detail fields/read-only guarantee/loading/empty/
+failure/retry/stale/context switching, project-view resizing, and health.
 
-## Merged MVP features and future work
+## Implemented features and future work
 
-Implemented in the merged MVP (phases 1–3 Must priorities):
+Implemented features:
 
-- Opt-in lazy.nvim plugin setup, `hnvim` launcher, `:Herdr`/`:HerdrClose`.
+- Opt-in lazy.nvim plugin setup, `hnvim` launcher, `:Herdr`/`:HerdrClose`,
+  `:HerdrInbox`, `:HerdrDashboard`, `:HerdrPRs`.
 - Dedicated workspace tabpage with project-focused sidebar, responsive tab
   bar with visible Actions entry, floating Actions menu, transient messages,
   Status details, form dialogs, and help dialog.
@@ -1178,16 +1392,22 @@ Implemented in the merged MVP (phases 1–3 Must priorities):
   role metadata; Actions copy of project worker workflow for existing managers;
   persistent shell and worker terminals with distinct attachments and
   detach-only lifecycle that never kills sessions.
+- Project management views: Inbox read/decision workflow with explicit
+  confirmed previews and stale/mismatch/duplicate guards; Dashboard manager/
+  worker counts, roles, models, states, approvals, and attach-by-address;
+  read-only GitHub PR list/detail with Herdr worker markers; clickable
+  top-right entries with compact Actions fallback; workspace-active inbox
+  summary watcher stopped on close.
 - Health check, Vim help, examples, and backend/frontend test suites.
 
-Not in this MVP (future/out-of-scope work):
+Not implemented (future/out-of-scope work):
 
-- **Dashboard**, **Inbox** messaging/approval UI, and **GitHub PR**
-  list/review integration from the PRD's Should-priority features.
 - Spawning workers from the UI, editing/removing/disabling machines in the UI,
-  interactive SSH prompts inside Neovim, and background status polling.
-- Deployment, merging, changing Herdr App internals, and remote execution
-  beyond the backend's `hc` forwarding support.
+  interactive SSH prompts inside Neovim, and background agent-status polling
+  (only the lightweight active-workspace Inbox summary refreshes).
+- GitHub mutations (merge, review, comment, close), deployment, merging,
+  changing Herdr App internals, and remote execution beyond the backend's
+  `hc` forwarding support.
 
 See [README](../README.md) for installation and the first-session quickstart,
 and [doc/herdrctl.nvim.txt](../doc/herdrctl.nvim.txt) for the Neovim help

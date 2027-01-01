@@ -1,8 +1,9 @@
 # herdrctl.nvim
 
 A lightweight Herdr workspace for Neovim. Browse local and SSH machines,
-register projects, launch or reconnect a manager, discover workers, and work
-in persistent terminal tabs without leaving the editor.
+register projects, launch or reconnect a manager, discover workers, review
+project Inbox messages, open the Dashboard, inspect read-only PRs, and work in
+persistent terminal tabs without leaving the editor.
 
 - **GitHub repository:** [`farhanrbnn/herdctl.nvim`](https://github.com/farhanrbnn/herdctl.nvim)
 - **Lua module:** `herdrctl` (`require("herdrctl")`, `:checkhealth herdrctl`)
@@ -17,15 +18,19 @@ The repository slug uses `herdctl.nvim`; the Lua module and commands use
 - Neovim >= 0.10 (developed and tested on 0.12).
 - Herdr Core with the `hc` CLI on your `PATH` when the workspace loads data.
   Plain `nvim` startup never invokes `hc`.
+- An authenticated GitHub CLI (`gh`) on the machine for the read-only PRs view
+  (invoked only when PRs are opened or refreshed; never at startup).
 - lazy.nvim / LazyVim for the setup shown below. No external Lua dependencies
   are required; the plugin ships its own UI and backend services.
 
-The MVP is already merged in this repository: a project-focused sidebar,
-Actions menu, local and SSH machine registration, agent detection, project
-registry, manager launch/reconnect, worker discovery by labels and roles,
-explicit worker-workflow copy, persistent shell/worker tabs, transient messages
-with full Status details, health checks, and documentation. Dashboard, Inbox,
-and GitHub PR views are future work; see [Not in this MVP](#not-in-this-mvp).
+The repository now includes the project-focused sidebar, Actions menu, local
+and SSH machine registration, agent detection, project registry, manager
+launch/reconnect, worker discovery by labels and roles, explicit
+worker-workflow copy, the project Inbox (read receipts, replies, and plan
+approve/revise/reject decisions with explicit confirmed previews), the
+Dashboard, read-only GitHub PR list/detail views, persistent shell/worker tabs,
+transient messages with full Status details, health checks, and documentation.
+See [Project management views](#project-management-views).
 
 ## Install with LazyVim
 
@@ -37,16 +42,21 @@ and GitHub PR views are future work; see [Not in this MVP](#not-in-this-mvp).
 return {
   {
     "farhanrbnn/herdctl.nvim",
-    lazy = false, -- setup registers :Herdr/:HerdrClose and checks HERDR_NVIM
+    lazy = false, -- setup registers commands and checks HERDR_NVIM
     opts = {
       -- explorer_width = 40,
       -- notify_errors = true,
       -- auto_insert_terminal = true,
       -- transient_timeout_ms = 4000,
+      -- inbox_refresh_ms = 30000, -- workspace-active inbox summary; 0 disables
       -- keys = {
       --   explorer = { actions = "p" },
       --   tabbar = { actions = "p" },
       --   terminal = { actions = "p" }, -- normal mode only
+      -- },
+      -- services = {
+      --   machines = ..., projects = ..., agents = ..., sessions = ...,
+      --   inbox = ..., dashboard = ..., pulls = ...,
       -- },
     },
     config = function(_, opts)
@@ -60,10 +70,11 @@ return {
    loads the new spec). With the default lazy root, the plugin is installed at
    `~/.local/share/nvim/lazy/herdctl.nvim`.
 
-`setup()` only merges options, registers `:Herdr` and `:HerdrClose`, and
-installs the opt-in hook. It makes no Herdr calls, starts no processes, and
-creates no global mappings. Existing LazyVim and OpenCode mappings stay
-untouched; workspace mappings are buffer-local.
+`setup()` only merges options, registers `:Herdr`, `:HerdrClose`,
+`:HerdrInbox`, `:HerdrDashboard`, and `:HerdrPRs`, and installs the opt-in
+hook. It makes no Herdr/hc/gh calls, starts no processes, and creates no
+global mappings. Existing LazyVim and OpenCode mappings stay untouched;
+workspace mappings are buffer-local.
 
 For a local checkout, use `dir` and `name` instead of the GitHub string, then
 restart Neovim (or run `:Lazy sync`) to load it:
@@ -152,7 +163,16 @@ services (the check is read-only, does not run `hc`, and checks `PATH` only;
    the clipboard is unavailable); it never reads clipboard contents or
    auto-sends into the manager.
 
-5. Close the workspace with `q` in the sidebar or `:HerdrClose`. You return
+5. Open project management views from the clickable top-right tab bar entries
+   (`Inbox`, `Dashboard`, `PRs`), the compact Actions fallback (`p`), or
+   `:HerdrInbox`, `:HerdrDashboard`, `:HerdrPRs`. The Inbox reads the selected
+   project's `herdr-inbox` messages, lets you read details and send explicit
+   confirmed replies or plan decisions, and blocks stale/decided/mismatched
+   actions. The Dashboard shows manager/worker totals, roles, models, work
+   states, and who needs approval, with Enter attaching by live address. PRs
+   lists and inspects worker and non-worker PRs read-only via `gh`.
+
+6. Close the workspace with `q` in the sidebar or `:HerdrClose`. You return
    to the editor tab, layout, and cursor state you had before. Closing tabs,
    closing the workspace, or quitting Neovim detaches attachments; it does not
    kill persistent Herdr sessions. Reopen and attach them from Actions (`p`)
@@ -167,6 +187,9 @@ services (the check is read-only, does not run `hc`, and checks `PATH` only;
 | `HERDR_NVIM=1 nvim ...` | Same opt-in as `hnvim`; uses the first file/directory argument or the current directory. |
 | `:Herdr [path]` | Open or focus the singleton workspace tabpage for `path` or the current working directory. |
 | `:HerdrClose` | Close the workspace, detach local attachments, and restore the previous editor tab/layout. |
+| `:HerdrInbox` | Open or focus the workspace and open the selected project's Inbox. |
+| `:HerdrDashboard` | Open or focus the workspace and open the selected project's Dashboard. |
+| `:HerdrPRs` | Open or focus the workspace and open the selected project's read-only PRs view. |
 
 `auto_open` in `setup()` can override the environment opt-in (`nil` follows
 `HERDR_NVIM=1`, `true` forces auto-open, `false` disables it).
@@ -178,10 +201,63 @@ All workspace mappings are buffer-local and configurable through `opts.keys`.
 | Buffer | Keys |
 | --- | --- |
 | Sidebar (explorer) | `<CR>` activate agent row (either line), `p` Actions menu, `A` add machine, `a` register project, `m` manager setup, `t` new shell tab, `x` close active terminal tab, `<Tab>`/`<S-Tab>` switch terminal tabs, `<C-l>` focus terminal, `r` refresh, `?` help, `q` close workspace |
-| Tab bar | `<CR>` activate tab/`[+]`/`Actions`, `p` Actions menu, `<Tab>`/`<S-Tab>` switch tabs, `<C-h>` sidebar, `<C-l>` terminal, `t` new shell, `x` close tab, `q` close workspace |
+| Tab bar | `<CR>` or click activates a tab/`[+]`/top-right `Inbox`/`Dashboard`/`PRs`/`Actions`, `p` Actions menu, `<Tab>`/`<S-Tab>` switch tabs, `<C-h>` sidebar, `<C-l>` terminal, `t` new shell, `x` close tab, `q` close workspace |
 | Terminal (normal mode) | `<Tab>`/`<S-Tab>` switch terminal tabs, `<C-h>` sidebar, `p` Actions menu; use `<C-\><C-n>` from terminal mode to reach normal mode (input keys stay untouched) |
 | Actions menu | `j`/`k` or arrows move, `<CR>` choose, `<Esc>`/`q` close and restore focus to the originating window |
 | Dialogs | `j`/`k` or arrows/`Tab`/`S-Tab` move, `<CR>`/`e` edit text or cycle select, `s`/`<C-s>` submit, `q`/`<Esc>` cancel (Status details is read-only with a single `Close` action) |
+| Inbox/Dashboard/PRs | `j`/`k` or arrows select, `<CR>` open/attach/confirm, `r` refresh/retry, `q`/`<Esc>` back or close; Inbox detail uses `a` approve, `v` request revision, `x` reject, `p` reply, and compose uses `e`/`<CR>` edit note, `s` preview, then `s`/`<CR>` explicit confirm |
+
+### Project management views
+
+- **Top-right entries and Actions fallback:** when width allows, the tab bar
+  shows clickable `Inbox <unread>/<urgent>`, `Dashboard`, and `PRs` entries
+  before `[+] Actions`. At narrow widths or when tabs need the room they
+  collapse into the Actions menu (always appended after the existing entries);
+  entries are disabled without a selected project. Existing sidebar, focus,
+  and mappings are preserved.
+- **Inbox (`:HerdrInbox`, Actions/Inbox):** reads the selected project's
+  `herdr-inbox` messages (backend parses Git common dir Markdown and
+  `HERDR_INBOX` headers, including linked worktrees) and shows unread/urgent
+  counts and `plan`, `blocker`, and `report` rows. Details call `inbox.read`
+  and show body, recipient, revision, state, and actions. Plans allow
+  approve/request revision/reject with an optional note; non-plans allow reply
+  with a required non-empty note. Every action opens an exact recipient/
+  revision/message preview and sends only after explicit confirmation
+  (`confirmed=true`). Stale, mismatched, already-decided, blank-reply, and
+  repeated confirms are blocked; no automatic send, forced delivery, or
+  silent retry occurs. `state_error` responses with `sent=true, delivered=true,
+  uncertain=false, decision` display Delivered/Already delivered accurately,
+  warn if persistence failed, and stay blocked without retry encouragement.
+  Uncertain delivery (`uncertain_delivery` with `sent=false, uncertain=true`,
+  timeouts) and malformed/missing success payloads block with manager-terminal
+  check guidance and never claim nothing was sent; only explicit definitive
+  failures report nothing sent and require refresh before a new preview.
+  Backend guards duplicate/uncertain decisions across restarts, and read and
+  decision state persist separately. Urgent counts cover urgent/critical/high
+  priorities, distinct from routine action plans, and unread counts are
+  independent.
+- **Dashboard (`:HerdrDashboard`, Actions/Dashboard):** refreshes with
+  `dashboard.get` and shows the manager, worker totals, roles, models, work
+  states, and who needs approval (`blocked` maps to `needs approval` through
+  the existing model). `available=false` shows unavailable, missing payloads
+  show unknown data, and an available empty worker list shows zero workers.
+  Enter attaches the selected manager/worker by live address without
+  duplicate tabs; entries without a live address disable attach.
+- **PRs (`:HerdrPRs`, Actions/PRs):** calls read-only `pulls.list`/`pulls.get`
+  via the project repository's authenticated `gh`; lists worker PRs identified
+  from Herdr markers (`worker`/`assignment` fields,
+  `<!-- herdr-pr project=<id> worker=<role> assignment=<id> -->`, `HERDR_PR`
+  JSON, or body/branch/title markers), and shows description, author,
+  branches, state, draft/review, and checks when available, plus the full URL.
+  GitHub operations stay read-only.
+- **Refresh and lifecycle:** open dialogs refresh their service; project/
+  machine changes close feature dialogs and refresh project context; manual
+  `r` refreshes or retries; stale callbacks are ignored; loading, empty,
+  failure, and retry states are shown. A lightweight inbox summary refresh
+  runs via `inbox_refresh_ms` (default 30000; 0 disables) only while the
+  workspace tab is open and active: switching to another tab suspends backend
+  calls/timer, returning resumes, and close/tab close stops it fully. Normal
+  `nvim` startup still makes no Herdr/hc/gh calls.
 
 ### Merged MVP notes and limits
 
@@ -237,8 +313,12 @@ All workspace mappings are buffer-local and configurable through `opts.keys`.
   `HERDRCTL_DATA_DIR`; corrupt JSON is preserved
   and reported as `storage_corrupt`. `setup()` has no `hc_path`, `candidates`,
   or `data_dir` keys and `:checkhealth herdrctl` checks `hc` on `PATH` only.
-- **No polling:** refresh with `r`; terminal exit updates the active tab
-  status. Transient messages appear near the terminal and time out after
+- **Refresh and polling limits:** press `r` or use each view's refresh key;
+  terminal exit updates the active tab status. No background agent/status
+  polling runs; only the lightweight Inbox summary refreshes while the
+  workspace tab is active (`inbox_refresh_ms`; suspended on other tabs,
+  stopped on close). Transient
+  messages appear near the terminal and time out after
   `transient_timeout_ms`; **Status details** keeps selected project/machine,
   agents/status, separate active session/address/machine/project (with compact
   tab tags such as `@demo`, `@Local`, `@?` after context switches), and full
@@ -269,8 +349,9 @@ All workspace mappings are buffer-local and configurable through `opts.keys`.
   deployment, or merge.
 
 The detailed guide covers dialog fields, SSH login handling, worker labels and
-limitations, configuration, persistence, health, troubleshooting, and the
-service reference: **[docs/usage.md](docs/usage.md)**.
+limitations, Inbox/Dashboard/PRs behavior and safety guards, configuration,
+persistence, health, troubleshooting, and the service reference:
+**[docs/usage.md](docs/usage.md)**.
 
 ## Development and tests
 
@@ -278,12 +359,17 @@ Run both suites directly with headless Neovim (isolated fixtures; no services
 or SSH needed):
 
 ```sh
-# Backend services (fake hc fixtures)
+# Backend services (isolated fake hc/gh fixtures)
 nvim --headless -u NONE -l tests/backend/run.lua
 
-# Frontend workspace (mocked backend services)
+# Frontend workspace and project management views (injected fixtures; no real
+# Inbox data, hc/gh, SSH, or clipboard access)
 nvim --headless -u NONE -l tests/frontend/run.lua
 ```
+
+Frontend tests run against injected services with isolated clipboard
+stubs/fake providers, isolated fake `hc`/`gh` backend fixtures, and no real
+Inbox data, live services, SSH, or GitHub access.
 
 Useful syntax checks (both test directories):
 
@@ -297,15 +383,14 @@ The backend service contract and method reference are in
 [docs/usage.md#backend-service-reference](docs/usage.md#backend-service-reference)
 and summarized by `:help herdrctl-backend`.
 
-## Not in this MVP
+## Scope and limits
 
-The merged MVP implements the Must-priority phases: machines, agent
-detection, project registration, manager launch/reconnect, worker discovery,
-and persistent terminal interaction. The PRD's later **Dashboard**, **Inbox**,
-and **GitHub PR list/review** features are not implemented yet. Also outside
-this MVP: spawning workers from the UI, editing/removing machines in the UI,
-interactive SSH prompts inside Neovim, live background polling of agent
-status, deployment, and merging.
+The plugin implements machines, agent detection, project registration, manager
+launch/reconnect, worker discovery, persistent terminal interaction, Inbox
+messages/decisions, Dashboard, and read-only GitHub PR inspection. Outside
+this scope: spawning workers from the UI, editing/removing machines in the
+UI, interactive SSH prompts inside Neovim, live background polling of agent
+status, GitHub mutations (merge/review/comment), deployment, and merging.
 
 ## License
 

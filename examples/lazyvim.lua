@@ -17,25 +17,30 @@
 --   name = "herdctl.nvim",
 -- and use the launcher at <checkout>/bin/hnvim.
 --
--- Setup only registers commands and the opt-in HERDR_NVIM hook. Ordinary
--- `nvim` startup makes no Herdr/hc calls and does not change existing
--- LazyVim or OpenCode mappings; all workspace mappings are buffer-local.
+-- Setup only registers commands (:Herdr/:HerdrClose/:HerdrInbox/
+-- :HerdrDashboard/:HerdrPRs) and the opt-in HERDR_NVIM hook. Ordinary `nvim`
+-- startup makes no Herdr/hc/gh calls and does not change existing LazyVim or
+-- OpenCode mappings; all workspace mappings are buffer-local.
 return {
   {
     "farhanrbnn/herdctl.nvim",
-    lazy = false, -- setup must run so :Herdr/:HerdrClose and HERDR_NVIM work
+    lazy = false, -- setup must run so the commands and HERDR_NVIM hook work
     opts = {
       -- auto_open = nil,              -- nil follows HERDR_NVIM=1
       -- explorer_width = 40,
       -- notify_errors = true,
       -- auto_insert_terminal = true,
       -- transient_timeout_ms = 4000,
+      -- inbox_refresh_ms = 30000,     -- workspace-active inbox summary; 0 disables
       -- keys = {
       --   explorer = { actions = "p" },
       --   tabbar = { actions = "p" },
       --   terminal = { actions = "p" }, -- normal mode only; input stays untouched
       -- },
-      -- services = { machines = ..., projects = ..., agents = ..., sessions = ... },
+      -- services = {
+      --   machines = ..., projects = ..., agents = ..., sessions = ...,
+      --   inbox = ..., dashboard = ..., pulls = ...,
+      -- },
     },
     config = function(_, opts)
       require("herdrctl").setup(opts)

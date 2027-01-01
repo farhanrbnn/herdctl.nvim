@@ -34,6 +34,30 @@ function M.register()
       desc = "Close the Herdr workspace and restore the editor",
     })
   end
+  if not command_exists("HerdrInbox") then
+    vim.api.nvim_create_user_command("HerdrInbox", function()
+      require("herdrctl.ui.workspace").open_inbox()
+    end, {
+      nargs = 0,
+      desc = "Open the selected project's Herdr Inbox",
+    })
+  end
+  if not command_exists("HerdrDashboard") then
+    vim.api.nvim_create_user_command("HerdrDashboard", function()
+      require("herdrctl.ui.workspace").open_dashboard()
+    end, {
+      nargs = 0,
+      desc = "Open the selected project's Herdr dashboard",
+    })
+  end
+  if not command_exists("HerdrPRs") then
+    vim.api.nvim_create_user_command("HerdrPRs", function()
+      require("herdrctl.ui.workspace").open_pulls()
+    end, {
+      nargs = 0,
+      desc = "Open the selected project's pull requests",
+    })
+  end
 end
 
 return M

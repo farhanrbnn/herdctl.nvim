@@ -1,7 +1,67 @@
 local M = {}
 
 local api = vim.api
+local model = require("herdrctl.ui.model")
 local ns = api.nvim_create_namespace("herdrctl-dialog")
+
+local function split_text_lines(value)
+  local text = tostring(value or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
+  local parts = {}
+  local start = 1
+  while true do
+    local idx = text:find("\n", start, true)
+    if not idx then
+      table.insert(parts, text:sub(start))
+      break
+    end
+    table.insert(parts, text:sub(start, idx - 1))
+    start = idx + 1
+  end
+  if #parts == 0 then
+    parts = { "" }
+  end
+  return parts
+end
+
+function M.split_lines(value)
+  return split_text_lines(value)
+end
+
+local function wrap_text_line(text, width)
+  local value = tostring(text or "")
+  if width == nil or width <= 0 or model.display_width(value) <= width then
+    return { value }
+  end
+  return model.wrap_text(value, width, "")
+end
+
+function M.append_error_lines(lines, err, width)
+  if type(err) ~= "table" then
+    err = { kind = "error", message = tostring(err or "Unknown error") }
+  end
+  local kind = tostring(err.kind or "error")
+  local message_parts = split_text_lines(err.message or "")
+  local function append_parts(prefix, parts)
+    for index, part in ipairs(parts) do
+      local text = index == 1 and (prefix .. part) or part
+      for _, wrapped in ipairs(wrap_text_line(text, width)) do
+        table.insert(lines, wrapped)
+      end
+    end
+  end
+  append_parts("Error [" .. kind .. "]: ", message_parts)
+  if type(err.hint) == "string" and err.hint ~= "" then
+    append_parts("Hint: ", split_text_lines(err.hint))
+  end
+  local interactive = type(err.interactive) == "table" and err.interactive or {}
+  local run = err.interactive_command
+  if (type(run) ~= "string" or run == "") and type(interactive.command) == "string" then
+    run = interactive.command
+  end
+  if type(run) == "string" and run ~= "" then
+    append_parts("Run: ", split_text_lines(run))
+  end
+end
 
 local function setup_highlights()
   api.nvim_set_hl(0, "HerdrDialogTitle", { link = "Title", default = true })
@@ -270,17 +330,28 @@ function Dialog:_render()
   end
 
   local function add_extra(text, group)
-    local line_number = add_line(text, nil)
-    if group then
-      line_groups[line_number] = group
+    local parts = split_text_lines(text)
+    local first_line = nil
+    for _, part in ipairs(parts) do
+      local line_number = add_line(part, nil)
+      if group then
+        line_groups[line_number] = group
+      end
+      if not first_line then
+        first_line = line_number
+      end
     end
-    return line_number
+    return first_line
   end
 
   for _, field in ipairs(self.fields) do
     if self:_field_visible(field) then
       table.insert(visible_fields, field)
-      add_line(self:_field_text(field), field)
+      local field_lines = split_text_lines(self:_field_text(field))
+      add_line(field_lines[1], field)
+      for index = 2, #field_lines do
+        add_line(field_lines[index], nil)
+      end
       if field.type == "picker" then
         field.picker_line_number = field_line_numbers[field.name]
         field.picker_highlight_line = nil
@@ -360,6 +431,13 @@ function Dialog:_render()
       table.insert(status_lines, { text = "Run: " .. interactive_command, group = "HerdrDialogWarn" })
     end
   end
+  local expanded_status_lines = {}
+  for _, entry in ipairs(status_lines) do
+    for _, part in ipairs(split_text_lines(entry.text)) do
+      table.insert(expanded_status_lines, { text = part, group = entry.group })
+    end
+  end
+  status_lines = expanded_status_lines
   for _, entry in ipairs(status_lines) do
     local line_number = add_extra(entry.text, entry.group)
     entry.line = line_number
@@ -396,7 +474,7 @@ function Dialog:_render()
     end
   end
   for _, entry in ipairs(status_lines) do
-    if entry.line then
+    if entry.line and #entry.text > 0 then
       api.nvim_buf_set_extmark(self.buf, ns, entry.line - 1, 0, {
         end_col = #entry.text,
         hl_group = entry.group,
@@ -1311,6 +1389,231 @@ function M.open(opts)
   bind_keys(dialog)
   dialog:_render()
   return dialog
+end
+
+function M.open_screen(opts)
+  opts = opts or {}
+  local screen = {
+    closed = false,
+    opts = opts,
+    title = opts.title or "Herdr",
+    configured_width = tonumber(opts.width) or 72,
+    configured_height = tonumber(opts.height) or 20,
+    width = 72,
+    max_height = 18,
+    lines = {},
+    prev_win = api.nvim_get_current_win(),
+    prev_tab = api.nvim_get_current_tabpage(),
+  }
+  screen.buf = api.nvim_create_buf(false, true)
+  vim.bo[screen.buf].bufhidden = "wipe"
+  vim.bo[screen.buf].swapfile = false
+  vim.bo[screen.buf].buflisted = false
+  vim.bo[screen.buf].filetype = opts.filetype or "herdrctl-dialog"
+  vim.bo[screen.buf].modifiable = false
+  local width = math.min(screen.configured_width, math.max(1, vim.o.columns - 2))
+  local height = math.min(screen.configured_height, math.max(1, vim.o.lines - 2))
+  local row = math.floor(math.max(0, vim.o.lines - (height + 2)) / 2)
+  local col = math.floor(math.max(0, vim.o.columns - (width + 2)) / 2)
+  local ok, win = pcall(api.nvim_open_win, screen.buf, true, {
+    relative = "editor",
+    row = row,
+    col = col,
+    width = width,
+    height = height,
+    style = "minimal",
+    border = "rounded",
+    title = " " .. tostring(screen.title) .. " ",
+    title_pos = "center",
+    zindex = 45,
+  })
+  if not ok then
+    pcall(api.nvim_buf_delete, screen.buf, { force = true })
+    error("herdrctl: failed to open screen: " .. tostring(win))
+  end
+  screen.win = win
+  vim.wo[win].wrap = true
+  vim.wo[win].cursorline = true
+  vim.wo[win].number = false
+  vim.wo[win].relativenumber = false
+  vim.wo[win].signcolumn = "no"
+  vim.wo[win].foldcolumn = "0"
+  vim.wo[win].winhl = "Normal:NormalFloat,FloatBorder:FloatBorder,FloatTitle:HerdrDialogTitle"
+
+  local group = api.nvim_create_augroup("HerdrctlScreen" .. tostring(screen.buf), { clear = true })
+  screen.augroup = group
+  api.nvim_create_autocmd("InsertLeave", {
+    group = group,
+    buffer = screen.buf,
+    callback = function()
+      if not screen.closed and type(opts.on_insert_leave) == "function" then
+        pcall(opts.on_insert_leave, screen)
+      end
+    end,
+  })
+
+  function screen:map(mode, lhs, rhs)
+    if not lhs or lhs == "" then
+      return
+    end
+    vim.keymap.set(mode, lhs, rhs, {
+      buffer = self.buf,
+      silent = true,
+      nowait = true,
+    })
+  end
+
+  function screen:on_left_mouse(handler)
+    self:map("n", "<LeftMouse>", function()
+      local mouse = vim.fn.getmousepos()
+      local line = type(mouse) == "table" and tonumber(mouse.line) or 1
+      local col = math.max(0, ((type(mouse) == "table" and tonumber(mouse.column)) or 1) - 1)
+      pcall(handler, self, line or 1, col)
+    end)
+  end
+
+  function screen:render()
+    if self.closed or not api.nvim_buf_is_valid(self.buf) then
+      return nil
+    end
+    local max_width = math.max(1, vim.o.columns - 2)
+    local width_now = math.min(self.configured_width, max_width)
+    self.width = math.max(1, width_now)
+    local max_height = math.max(1, vim.o.lines - 2)
+    self.max_height = max_height
+    local spec = type(self.opts.render) == "function" and self.opts.render(self) or self.spec or {}
+    if type(spec) ~= "table" then
+      spec = {}
+    end
+    local raw_lines = spec.lines or {}
+    if type(raw_lines) ~= "table" then
+      raw_lines = {}
+    end
+    local lines = {}
+    local line_map = {}
+    for raw_index, line in ipairs(raw_lines) do
+      line_map[raw_index] = #lines + 1
+      for _, part in ipairs(split_text_lines(line)) do
+        table.insert(lines, part)
+      end
+    end
+    if #lines == 0 then
+      lines = { "" }
+    end
+    local height_now = math.min(#lines, self.configured_height, max_height)
+    height_now = math.max(1, height_now)
+    pcall(api.nvim_buf_set_option, self.buf, "modifiable", true)
+    api.nvim_buf_set_lines(self.buf, 0, -1, false, lines)
+    pcall(api.nvim_buf_set_option, self.buf, "modifiable", false)
+    api.nvim_buf_clear_namespace(self.buf, ns, 0, -1)
+    for _, hl in ipairs(spec.highlights or {}) do
+      local raw_line = tonumber(hl.line) or 1
+      local mapped_line = line_map[raw_line] or math.min(raw_line, #lines)
+      local line_index = mapped_line - 1
+      if line_index >= 0 and line_index < #lines then
+        local line_text = lines[line_index + 1]
+        if hl.line_hl_group then
+          pcall(api.nvim_buf_set_extmark, self.buf, ns, line_index, 0, {
+            line_hl_group = hl.line_hl_group,
+          })
+        end
+        if hl.hl_group then
+          local start_col = math.max(0, math.min(#line_text, tonumber(hl.start_col) or 0))
+          local end_col = math.max(start_col, math.min(#line_text, tonumber(hl.end_col) or #line_text))
+          if end_col > start_col then
+            pcall(api.nvim_buf_set_extmark, self.buf, ns, line_index, start_col, {
+              end_col = end_col,
+              hl_group = hl.hl_group,
+            })
+          end
+        end
+      end
+    end
+    if api.nvim_win_is_valid(self.win) then
+      local outer_width = self.width + 2
+      local outer_height = height_now + 2
+      local row_now = math.floor(math.max(0, vim.o.lines - outer_height) / 2)
+      local col_now = math.floor(math.max(0, vim.o.columns - outer_width) / 2)
+      pcall(api.nvim_win_set_config, self.win, {
+        relative = "editor",
+        row = row_now,
+        col = col_now,
+        width = self.width,
+        height = height_now,
+        style = "minimal",
+        border = "rounded",
+        title = " " .. tostring(self.title or "") .. " ",
+        title_pos = "center",
+        zindex = 45,
+      })
+      local cursor_line = tonumber(spec.cursor_line) or tonumber(self.cursor_line) or 1
+      if line_map[cursor_line] then
+        cursor_line = line_map[cursor_line]
+      end
+      cursor_line = math.max(1, math.min(#lines, cursor_line))
+      local cursor_col = tonumber(spec.cursor_col) or tonumber(self.cursor_col) or 0
+      cursor_col = math.max(0, math.min(#(lines[cursor_line] or ""), cursor_col))
+      pcall(api.nvim_win_set_cursor, self.win, { cursor_line, cursor_col })
+    end
+    self.lines = lines
+    self.spec = nil
+    return lines
+  end
+
+  function screen:reflow()
+    return self:render()
+  end
+
+  function screen:set_title(title)
+    self.title = tostring(title or "Herdr")
+    if not self.closed then
+      self:render()
+    end
+  end
+
+  function screen:close(restore)
+    if self.closed then
+      return
+    end
+    self.closed = true
+    if self.augroup then
+      pcall(api.nvim_del_augroup_by_id, self.augroup)
+    end
+    if self.win and api.nvim_win_is_valid(self.win) then
+      pcall(api.nvim_win_close, self.win, true)
+    end
+    if self.buf and api.nvim_buf_is_valid(self.buf) then
+      pcall(api.nvim_buf_delete, self.buf, { force = true })
+    end
+    if type(self.opts.on_close) == "function" then
+      pcall(self.opts.on_close, self)
+    end
+    if restore ~= false and self.prev_win and api.nvim_win_is_valid(self.prev_win) then
+      pcall(api.nvim_set_current_win, self.prev_win)
+    end
+  end
+
+  function screen:cancel()
+    if self.closed then
+      return
+    end
+    if type(self.opts.on_cancel) == "function" then
+      pcall(self.opts.on_cancel, self)
+    end
+    self:close()
+  end
+
+  function screen:submit()
+    if self.closed then
+      return false
+    end
+    if type(self.opts.on_submit) == "function" then
+      return self.opts.on_submit(self)
+    end
+    return false
+  end
+
+  return screen
 end
 
 return M

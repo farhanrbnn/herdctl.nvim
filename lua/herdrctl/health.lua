@@ -5,10 +5,15 @@ local M = {}
 
 local EXPECTED = {
   machines = { "list", "add", "status" },
-  agents = { "detect" },
-  projects = { "list", "add", "launch_manager", "workers" },
+  agents = { "detect", "models" },
+  projects = { "list", "add", "launch_manager", "workers", "worker_workflow" },
   sessions = { "list", "create", "attach_info", "close", "detach" },
+  inbox = { "list", "read", "respond" },
+  dashboard = { "get" },
+  pulls = { "list", "get" },
 }
+
+M.EXPECTED = EXPECTED
 
 local function get_health(opts)
   if opts.health then
@@ -76,7 +81,7 @@ function M.check(opts)
     })
   end
 
-  for _, name in ipairs({ "machines", "agents", "projects", "sessions" }) do
+  for _, name in ipairs({ "machines", "agents", "projects", "sessions", "inbox", "dashboard", "pulls" }) do
     local service = service_for(name, opts)
     if type(service) ~= "table" then
       health.error(string.format("Backend service '%s' is unavailable (%s)", name, backend.MODULES[name] or name), {
