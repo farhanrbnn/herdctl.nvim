@@ -44,6 +44,51 @@ function M.write_executable(path, text)
   return path
 end
 
+function M.git(cwd, args)
+  local argv = { "git", "-C", cwd }
+  for _, value in ipairs(args or {}) do
+    argv[#argv + 1] = tostring(value)
+  end
+  local output = vim.fn.system(argv)
+  if vim.v.shell_error ~= 0 then
+    error("git failed (" .. tostring(vim.v.shell_error) .. "): " .. table.concat(argv, " ") .. "\n" .. tostring(output), 2)
+  end
+  return output
+end
+
+function M.init_git_repo(path)
+  vim.fn.mkdir(path, "p")
+  M.git(path, { "init", "-q" })
+  M.git(path, { "config", "user.email", "test@example.com" })
+  M.git(path, { "config", "user.name", "Test User" })
+  M.git(path, { "config", "commit.gpgsign", "false" })
+  M.write_file(path .. "/README.md", "test\n")
+  M.git(path, { "add", "README.md" })
+  M.git(path, { "commit", "-q", "--no-verify", "-m", "init" })
+  return path
+end
+
+-- Shared helper for fake hc exec_cmd.sh wrappers in remote tests: executes
+-- the fixed remote command locally and emits an hc ExecResult JSON fixture.
+function M.exec_wrapper_script()
+  return [[while [ $# -gt 0 ]; do
+  if [ "$1" = "--" ]; then
+    shift
+    break
+  fi
+  shift
+done
+out=$(mktemp)
+err=$(mktemp)
+"$@" >"$out" 2>"$err"
+code=$?
+b64out=$(base64 <"$out" | tr -d '\r\n')
+b64err=$(base64 <"$err" | tr -d '\r\n')
+rm -f "$out" "$err"
+printf '{"code":%d,"ms":1,"signal":null,"stdout":"%s","stderr":"%s","timed_out":false,"truncated":false}\n' "$code" "$b64out" "$b64err"
+exit 0]]
+end
+
 -- Parse fake executable logs: each CALL line holds tab-separated argv entries.
 function M.read_calls(path)
   local content = M.read_file(path)
@@ -178,6 +223,8 @@ function M.new_fake(initial)
     data_dir = base .. "/data",
     log = base .. "/hc.log",
     hc_path = M.root .. "/tests/backend/fake_hc.sh",
+    gh_log = base .. "/gh.log",
+    gh_path = M.root .. "/tests/backend/fake_gh.sh",
   }, Fake)
   if type(initial) == "table" then
     for name, value in pairs(initial) do
@@ -250,10 +297,9 @@ local function split_tabs(line)
   return parts
 end
 
--- fake_hc.sh logs each argv entry as a tab-separated base64 token so
+-- Fake CLI logs write each argv entry as a tab-separated base64 token so
 -- multiline arguments (such as startup workflow prompts) round-trip exactly.
-function Fake:calls()
-  local content = M.read_file(self.log)
+local function decode_calls(content)
   local calls = {}
   if not content then
     return calls
@@ -279,8 +325,17 @@ function Fake:calls()
   return calls
 end
 
+function Fake:calls()
+  return decode_calls(M.read_file(self.log))
+end
+
+function Fake:gh_calls()
+  return decode_calls(M.read_file(self.gh_log))
+end
+
 function Fake:clear_log()
   pcall(vim.uv.fs_unlink, self.log)
+  pcall(vim.uv.fs_unlink, self.gh_log)
 end
 
 function M.configure(fake, overrides)
@@ -290,9 +345,12 @@ function M.configure(fake, overrides)
     env = {
       FAKE_HC_DIR = fake.dir,
       FAKE_HC_LOG = fake.log,
+      FAKE_GH_DIR = fake.dir,
+      FAKE_GH_LOG = fake.gh_log,
     },
     data_dir = fake.data_dir,
     timeout_ms = 4000,
+    gh_path = fake.gh_path,
   }
   local function merged(extra)
     local cfg = {}
@@ -321,6 +379,9 @@ function M.configure(fake, overrides)
   require("herdrctl.services.agents").configure(merged(overrides.agents))
   require("herdrctl.services.projects").configure(merged(overrides.projects))
   require("herdrctl.services.sessions").configure(merged(overrides.sessions))
+  require("herdrctl.services.inbox").configure(merged(overrides.inbox))
+  require("herdrctl.services.dashboard").configure(merged(overrides.dashboard))
+  require("herdrctl.services.pulls").configure(merged(overrides.pulls))
 end
 
 function M.default_fixtures()
@@ -339,6 +400,9 @@ function M.default_fixtures()
     ls = { hidden_finished = 0, machines = {}, terminals = {} },
     ls_manager = { hidden_finished = 0, machines = {}, terminals = {} },
     ls_worker = { hidden_finished = 0, machines = {}, terminals = {} },
+    send = { ok = true },
+    gh_pr_list = { raw = "[]" },
+    gh_pr_view = { raw = "{}" },
   }
 end
 

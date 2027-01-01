@@ -4,6 +4,47 @@ local U = require("herdrctl.core.util")
 
 local M = {}
 
+-- Mirrors lua/herdrctl/ui/model.lua status_label so Dashboard correctly
+-- treats blocked and approval-waiting worker states as needing approval.
+function M.status_label(raw_status)
+  local normalized = tostring(raw_status or "unknown"):lower():gsub("[_%-]+", " "):gsub("%s+", " ")
+  if normalized == "done" or normalized == "complete" or normalized == "completed" then
+    return "complete"
+  end
+  if normalized == "blocked" or normalized == "needs approval" or normalized == "needs approval needed"
+      or normalized == "approval" or normalized == "waiting approval" or normalized == "waiting for approval" then
+    return "needs approval"
+  end
+  if normalized == "working" or normalized == "running" or normalized == "busy" or normalized == "in progress" then
+    return "working"
+  end
+  if normalized == "idle" or normalized == "ready" or normalized == "waiting" or normalized == "available"
+      or normalized == "live" then
+    return "idle"
+  end
+  if normalized == "exited" or normalized == "stopped" or normalized == "dead" or normalized == "offline" then
+    return "exited"
+  end
+  if normalized == "" then
+    return "unknown"
+  end
+  return normalized
+end
+
+local function raw_status_of(raw)
+  local status = raw.status
+  if status == nil then
+    status = raw.state
+  end
+  if status == nil then
+    status = raw.lifecycle
+  end
+  if type(status) == "table" then
+    status = status.status or status.state or status.label or status.name
+  end
+  return status
+end
+
 function M.machine_id_from_address(address)
   if type(address) == "string" then
     local prefix = address:match("^([^/]+)/")
@@ -71,6 +112,8 @@ function M.session(raw, opts)
   local kind = labels["herdr.kind"] or raw.kind or opts.kind
   local agent_kind = labels["herdr.agent"] or raw.agent_kind or raw.agent
   local model = labels["herdr.model"] or raw.model or labels["model"]
+  local assignment = labels["herdr.assignment"] or raw.assignment
+  local assignment_status = labels["herdr.assignment-status"] or raw.assignment_status or raw.assignmentStatus
 
   if opts.labels then
     for k, v in pairs(opts.labels) do
@@ -83,11 +126,26 @@ function M.session(raw, opts)
     agent = agent or labels["herdr.agent"]
     agent_kind = agent_kind or labels["herdr.agent"]
     model = model or labels["herdr.model"]
+    assignment = assignment or labels["herdr.assignment"]
+    assignment_status = assignment_status or labels["herdr.assignment-status"]
   end
 
   if worker_role ~= nil then
     worker_role = tostring(worker_role)
   end
+  if assignment ~= nil then
+    assignment = tostring(assignment)
+  end
+  if assignment_status ~= nil then
+    assignment_status = tostring(assignment_status)
+  end
+
+  local status_source = raw_status_of(raw)
+  local status_label = M.status_label(status_source)
+  local needs_approval = status_label == "needs approval"
+    or (assignment_status ~= nil and M.status_label(assignment_status) == "needs approval")
+    or labels["herdr.needs-approval"] == "true"
+    or raw.needs_approval == true
 
   local session = {
     id = address,
@@ -100,6 +158,10 @@ function M.session(raw, opts)
     model = model,
     role = role,
     worker_role = worker_role,
+    assignment = assignment,
+    assignment_status = assignment_status,
+    status_label = status_label,
+    needs_approval = needs_approval,
     kind = kind,
     cwd = raw.cwd,
     state = raw.state or "live",

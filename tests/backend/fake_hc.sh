@@ -103,6 +103,12 @@ case "$cmd" in
     fi
     emit exec
     ;;
+  send)
+    if [ -x "$dir/send_cmd.sh" ]; then
+      exec "$dir/send_cmd.sh" "$@"
+    fi
+    emit send
+    ;;
   kill|rm)
     emit "forbidden_$cmd"
     ;;
