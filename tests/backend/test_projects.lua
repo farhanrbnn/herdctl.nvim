@@ -376,7 +376,13 @@ t.test("projects.launch_manager launches once with labels and model", function()
   t.assert_true(type(workflow.text) == "string" and workflow.text ~= "")
   t.assert_true(workflow.text:find("\n", 1, true) ~= nil, "workflow should be multiline text")
   t.assert_eq(run_call[dash_idx + 5], workflow.text, "fresh supported launch must append the workflow startup prompt")
+  t.assert_contains(run_call[dash_idx + 5], "## Coordinator rules (read first)")
   t.assert_eq(#run_call, dash_idx + 5, "workflow prompt must be the final agent argv entry")
+  local workflow_err2, workflow2 = t.call(projects.worker_workflow, {
+    project_id = project.id,
+  })
+  t.assert_nil(workflow_err2)
+  t.assert_eq(workflow2.text, workflow.text, "copied workflow text must be identical to the fresh launch prompt")
   t.assert_eq(count_calls(fake, "send"), 0)
   t.assert_eq(count_calls(fake, "get"), 0)
   t.assert_eq(count_calls(fake, "exec"), 0)
@@ -424,6 +430,7 @@ t.test("projects.launch_manager reconnects to an existing manager without spawni
   }, { expect_async = true })
   t.assert_nil(workflow_err)
   t.assert_contains(workflow.text, "herdr.project=" .. project.id)
+  t.assert_contains(workflow.text, "## Coordinator rules (read first)")
 end)
 
 t.test("projects.launch_manager ignores non-matching labeled managers", function()
@@ -1059,8 +1066,9 @@ t.test("projects.worker_workflow returns project-specific safe text and validate
     "Frontend",
     "QA",
     "at most six (6) active workers",
-    "Do not do any delegation work automatically on startup",
-    "Wait for explicit user authorization",
+    "Coordinator rules (read first)",
+    "Treat any implementation request, including a one-line change, as a task to plan and delegate",
+    "No worker starts on startup or before approval",
     "one persistent process",
     "dedicated safe Git worktree per role",
     "reuse",
@@ -1150,6 +1158,90 @@ t.test("projects.worker_workflow returns project-specific safe text and validate
   }, { expect_async = true })
   t.assert_true(unknown_result == nil)
   t.assert_error(unknown_err, "not_found", "Project not found")
+end)
+
+t.test("projects.worker_workflow places coordinator rules first and tests approval, revision/rejection, no direct edits, dispatch and blocked cases", function()
+  local fake, _, projects = setup()
+  local alpha = make_project_dir(fake, "alpha")
+  local project = add_project(projects, "Alpha", alpha)
+  fake:clear_log()
+
+  local err, result = t.call(projects.worker_workflow, { project_id = project.id }, { expect_async = true })
+  t.assert_nil(err)
+  local text = result.text
+  t.assert_true(type(text) == "string" and text ~= "")
+
+  -- Coordinator rules must be first, before project data and all other sections.
+  local rules_pos = text:find("## Coordinator rules (read first)", 1, true)
+  local project_pos = text:find("Project data", 1, true)
+  t.assert_true(rules_pos ~= nil, "workflow must start with coordinator rules")
+  t.assert_true(project_pos ~= nil, "workflow must include project data")
+  t.assert_true(rules_pos < project_pos, "coordinator rules must precede project data")
+  t.assert_true(text:find("## Activation and manager rules", 1, true) == nil,
+    "conflicting legacy activation section must be removed")
+  t.assert_true(text:find("Wait for explicit user authorization", 1, true) == nil,
+    "old separate authorization wording must be removed")
+  t.assert_true(text:find("When the user authorizes delegation", 1, true) == nil,
+    "old delegation authorization wording must be removed")
+  t.assert_true(text:find("Do not do any delegation work automatically on startup", 1, true) == nil,
+    "old startup delegation wording must be removed")
+
+  local required = {
+    -- Any implementation request, including small changes, is planned and delegated.
+    "Treat any implementation request, including a one-line change, as a task to plan and delegate",
+    "The manager may inspect, plan, review and report",
+    "The manager must not edit project files directly or implement a fallback, even while waiting for approval",
+    "Leave questions and ordinary chat alone",
+    -- Full plan -> exact revision approval -> dispatch -> launch verification sequence.
+    "publish a scoped Inbox plan with Backend, Frontend and QA",
+    "Wait for that exact plan revision's approval before any implementation or dispatch",
+    "No worker starts on startup or before approval",
+    "Approval of that plan revision authorizes dispatch without another request to \"spawn a worker\"",
+    "After approval, reuse compatible idle workers or launch separate persistent Herdr terminals",
+    "Verify live role addresses, assigned worktrees and project labels through Herdr",
+    "report the verified addresses",
+    "surface launch failures as blockers",
+    "If dispatch, identity verification, or a worker is blocked or fails, report the exact blocker and preserve sessions",
+    "No silent fallback to manager edits or internal subagents",
+    "preserve the six-worker cap and existing safeguards",
+    -- Revision, rejection, no direct edits and blocked/failure cases.
+    "Revision requests require a new plan revision and fresh approval; rejection stops the request",
+    "must not edit files or launch workers for a rejected or unapproved revision",
+    "Plans allow `approve`, `revise`, or `reject` with an optional note",
+    "superseded plan revision is stale even if it was never answered",
+    -- Small-change font example.
+    "Small-change example: for a font change, Frontend implements, Backend reviews with evidence and QA verifies",
+    "review only, no edits",
+    "the manager must not make the font edit itself or fall back to direct edits",
+    "Backend reviews with evidence and QA verifies",
+    "report blockers instead of falling back to direct edits",
+    "How to tell when a worker is missing",
+    "Failure handling",
+  }
+  for _, needle in ipairs(required) do
+    t.assert_contains(text, needle)
+  end
+
+  local plan_pos = text:find("publish a scoped Inbox plan with Backend, Frontend and QA", 1, true)
+  local approval_pos = text:find("Wait for that exact plan revision's approval", 1, true)
+  local dispatch_pos = text:find("Approval of that plan revision authorizes dispatch", 1, true)
+  local launch_pos = text:find("After approval, reuse compatible idle workers or launch separate persistent Herdr terminals", 1, true)
+  local verify_pos = text:find("Verify live role addresses, assigned worktrees and project labels through Herdr", 1, true)
+  local report_pos = text:find("report the verified addresses", 1, true)
+  t.assert_true(plan_pos and approval_pos and plan_pos < approval_pos)
+  t.assert_true(dispatch_pos and approval_pos < dispatch_pos)
+  t.assert_true(launch_pos and dispatch_pos < launch_pos)
+  t.assert_true(verify_pos and launch_pos < verify_pos)
+  t.assert_true(report_pos and verify_pos < report_pos)
+
+  -- Generated instructions are deterministic for copied workflows.
+  local err2, copy1 = t.call(projects.worker_workflow, { project_id = project.id })
+  local err3, copy2 = t.call(projects.worker_workflow, { project_id = project.id })
+  t.assert_nil(err2)
+  t.assert_nil(err3)
+  t.assert_eq(copy1.text, text)
+  t.assert_eq(copy2.text, text)
+  t.assert_eq(#fake:calls(), 0)
 end)
 
 t.test("projects.workers discovers workers by project and role labels", function()

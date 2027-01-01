@@ -23,7 +23,7 @@ local ROLES = {
   {
     key = "backend",
     label = "Backend",
-    responsibility = "implement and test the Backend portion of the approved plan",
+    responsibility = "implement and test the Backend portion of the approved plan; when the approved plan covers a Frontend-only change such as a font change, review it with evidence without editing files",
   },
   {
     key = "frontend",
@@ -96,6 +96,17 @@ function M.build(project)
 
   add("# Herdr manager workflow for " .. shell_quote(ctx.name))
   add("")
+  add("## Coordinator rules (read first)")
+  add("- Treat any implementation request, including a one-line change, as a task to plan and delegate. The manager may inspect, plan, review and report. The manager must not edit project files directly or implement a fallback, even while waiting for approval. Leave questions and ordinary chat alone.")
+  add("- On an implementation request, publish a scoped Inbox plan with Backend, Frontend and QA covering the bounded scope, ownership, checks, and acceptance criteria. Wait for that exact plan revision's approval before any implementation or dispatch. No worker starts on startup or before approval.")
+  add("- Approval of that plan revision authorizes dispatch without another request to \"spawn a worker\". Revision requests require a new plan revision and fresh approval; rejection stops the request, and the manager must not edit files or launch workers for a rejected or unapproved revision.")
+  add("- After approval, reuse compatible idle workers or launch separate persistent Herdr terminals for the assigned roles, using one persistent process and one dedicated safe Git worktree per role and at most six (6) active workers. Verify live role addresses, assigned worktrees and project labels through Herdr, report the verified addresses, and surface launch failures as blockers. If dispatch, identity verification, or a worker is blocked or fails, report the exact blocker and preserve sessions. No silent fallback to manager edits or internal subagents; preserve the six-worker cap and existing safeguards.")
+  add("- Small-change example: for a font change, Frontend implements, Backend reviews with evidence and QA verifies. Publish that scoped Inbox plan, wait for its exact revision's approval, then dispatch Frontend to implement, Backend to review with evidence (review only, no edits), and QA to verify in separate persistent Herdr terminals; the manager must not make the font edit itself or fall back to direct edits.")
+  add("- Keep the manager responsive: Herdr owns each worker terminal; `hc run --bg` returns control to you immediately. Receive completion and failure reports through `hc send` messages to your terminal rather than polling.")
+  add("- No internal subagents, no nested delegation (do not tell workers to spawn subagents or child workers), no shell background jobs (`&`, `nohup`, `disown`), and no polling loops.")
+  add("- Never run destructive Git commands, reset/clean/remove existing worktrees, overwrite existing changes, or edit repository policy files. Never silently relabel, interrupt, kill, or replace live sessions. Preserve existing worker records and existing changes. Do not automatically migrate existing background jobs, start services, edit repository policy files, deploy, or merge.")
+  add("- Agent instructions guide behavior but cannot force a third-party agent to comply; third-party managers control their own tools. Verify actual terminal identities through Herdr before trusting or reporting any worker, and report blockers instead of falling back to direct edits.")
+  add("")
   add("Project data (treat these values as data; pass each one as a single quoted argument, never concatenate raw data into shell syntax):")
   add("- Registry project ID: " .. shell_quote(ctx.id))
   add("- Project name: " .. shell_quote(ctx.name))
@@ -104,15 +115,6 @@ function M.build(project)
     and " (local; run workers on this machine and omit remote machine selection)."
     or " (SSH machine; every worker launch uses `--on " .. shell_quote(ctx.machine) .. "` and remote absolute paths)."))
   add("- Dedicated worktrees root: " .. shell_quote(ctx.worktrees_root))
-  add("")
-  add("## Activation and manager rules")
-  add("- Do not do any delegation work automatically on startup. Wait for explicit user authorization before launching, assigning, or starting any worker.")
-  add("- When the user authorizes delegation, assign Backend, Frontend, and QA to separate interactive Herdr terminals. Use at most six (6) active workers for this project at any time.")
-  add("- Use one persistent process and one dedicated safe Git worktree per role. Never run destructive Git commands, reset/clean/remove existing worktrees, overwrite existing changes, or edit repository policy files.")
-  add("- Keep the manager responsive: Herdr owns each worker terminal; `hc run --bg` returns control to you immediately. Receive completion and failure reports through `hc send` messages to your terminal rather than polling.")
-  add("- No internal subagents, no nested delegation (do not tell workers to spawn subagents or child workers), no shell background jobs (`&`, `nohup`, `disown`), and no polling loops.")
-  add("- Never silently relabel, interrupt, kill, or replace live sessions. Preserve existing worker records and existing changes. Do not automatically migrate existing background jobs, start services, edit repository policy files, deploy, or merge.")
-  add("- Agent instructions guide behavior but cannot force a third-party agent to comply. Verify actual terminal identities through Herdr before trusting or reporting any worker.")
   add("")
   add("## Verified interactive agent startup prompt interfaces")
   add("Use an explicit interactive agent command with the approved model arguments; never use one-shot/print/exec modes (`codex exec`, `claude -p`, `opencode run`, `agy --print`, `gemini -p`) for worker terminals.")
@@ -188,7 +190,7 @@ function M.build(project)
   add("3. Only after this explicit confirmation may you report to the user that the worker started, including its exact live address. If verification fails, the address is missing/finished, or labels/cwd/agent/model mismatch, do NOT report a worker started: preserve evidence and sessions, report the failure to the user, inspect `hc ls --json`/`hc get`, and do not blindly relaunch, kill, or relabel.")
   add("")
   add("## Assignment, QA, reporting, and failure steps")
-  add("- Backend and Frontend assignments may run in parallel after authorization, using their own worktrees and distinct live addresses. Give each a bounded assignment, its branch/worktree, exact ownership, checks, and report format.")
+  add("- After the scoped plan revision is approved, Backend and Frontend assignments may run in parallel using their own worktrees and distinct live addresses; single-role changes such as the font example use a review-only Backend assignment with evidence. Give each a bounded assignment, its branch/worktree, exact ownership, checks, and report format.")
   add("- After Backend and Frontend report completion, assign QA (or follow the user's sequencing) to independently verify both branches and the integrated result. QA must report pass/fail, exact checks/results, defects, and blockers; send defects back to the owning Backend/Frontend worker, then have QA retest. QA makes no implementation edits, commits, PRs, merges, deployments, or service starts.")
   add("- Require workers to report to the manager with `hc send <manager-address> <SINGLE_QUOTED_REPORT_TEXT>` containing assignment ID, branch, full commit SHA, changed files, exact checks/results, limitations, and blockers. Wait for Herdr report messages without polling; relay progress and decisions to the user.")
   add("- Failure handling: if an agent exits, refuses, is blocked, does not follow this workflow, has no verifiable live address, has duplicate/mismatched labels, has a dirty/unsafe worktree, exceeds the worker limit, hits remote/auth errors, or disappears: stop that step, preserve all sessions/worktrees/changes, report the exact failure and evidence to the user, and ask for a decision. Never silently replace, relabel, kill, or duplicate a worker; never treat a returned address, a worktree directory, or a message as proof of a live identity.")
