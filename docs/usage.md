@@ -168,14 +168,20 @@ HNVIM_NVIM=/opt/homebrew/bin/nvim hnvim .
    persistent Herdr terminal with `herdr.project`, `herdr.role=manager`, and
    agent/model labels; its terminal attachment opens. If a live manager for
    the project already exists, the backend reconnects to it instead of spawning
-   another and preserves its reported model.
+   another and preserves its reported model. The dialog shows a **Reconnect**
+   notice explaining that reconnecting preserves the session and its existing
+   instructions, does not restart the manager, and never auto-sends workflow
+   text; close the dialog and use Actions → **Copy worker workflow** for manual
+   paste.
 4. Work in terminals: type in the manager terminal. To return to the sidebar
    from terminal mode, press `<C-\><C-n>` then `<C-h>`. Press `t` to create a
    persistent shell tab; use `<Tab>`/`<S-Tab>` in normal mode or on the tab bar
    to switch tabs. Press `x` to close the active tab attachment (the Herdr
    session remains). In terminal normal mode press `p` for Actions (attach
-   session, status details, switch context, and so on); terminal input keys are
-   untouched.
+   session, status details, switch context, copy worker workflow, and so on);
+   terminal input keys are untouched. Actions → **Copy worker workflow** only
+   copies text for manual paste into an existing manager; it never restarts a
+   manager or auto-sends.
 5. Review project management views: activate the top-right `Inbox`,
    `Dashboard`, or `PRs` entries when they fit, use the compact Actions (`p`)
    fallback, or run `:HerdrInbox`, `:HerdrDashboard`, `:HerdrPRs`. Inbox shows
@@ -372,10 +378,11 @@ Root entries:
   unnamed Vim register and warns with terminal paste guidance
   (`<C-\><C-n>""pi` in the manager terminal); if every write fails it reports
   `clipboard_failed`. Clipboard contents are never read. It never opens a
-  terminal, launches/messages a manager, or pastes automatically: paste it
-  manually into an existing manager terminal. Backend errors (including a
-  missing service) appear transiently and in Actions → **Status details**;
-  focus returns to the originating window.
+  terminal, launches/restarts/messages a manager, or pastes automatically:
+  paste it manually into an existing manager terminal. Success and fallback
+  confirmations state that nothing was sent automatically. Backend errors
+  (including a missing service) appear transiently and in Actions → **Status
+  details**; focus returns to the originating window.
 
 ### Sidebar keys (buffer-local)
 
@@ -762,10 +769,15 @@ The backend:
 On success the frontend opens or focuses the manager terminal: it resolves
 `hc get <address> --json` and attaches with `hc attach <address>` in a native
 terminal buffer, and refreshes workers/sessions. Existing-manager reconnect
-does not spawn anything and preserves the manager's reported model; only a
-new launch uses the picker's chosen model or Agent default omission. The
-manager terminal is labelled so the sidebar and reconnect logic find it later,
-including after Neovim restarts. Errors (`agent_not_installed`,
+does not spawn, restart, or replace anything: it preserves the session, its
+existing instructions, and its reported model; only a new launch uses the
+picker's chosen model or Agent default omission. The Manager setup dialog for
+an existing manager displays a **Reconnect** notice explaining that reconnect
+preserves the session and its instructions, never auto-sends workflow text,
+and pointing to Actions → **Copy worker workflow** for manual paste after
+closing the dialog. The manager terminal is labelled so the sidebar and
+reconnect logic find it later, including after Neovim restarts. Errors
+(`agent_not_installed`,
 `no_agent_installed`, `unknown_agent`, `needs_login`, `not_found`,
 `hc_failed`, etc.) stay in the dialog and are also shown transiently and in
 Actions → **Status details**.
@@ -882,41 +894,82 @@ How discovery works:
 
 Newly launched managers receive the project-specific delegation workflow from
 the backend automatically. Reconnected existing managers are never auto-sent
-new instructions. Instead, Actions (`p`) → **Copy worker workflow** calls
+new instructions and are never restarted or replaced. The Manager setup
+dialog for an existing manager shows a **Reconnect** notice explaining that
+reconnecting preserves the session and its existing instructions, does not
+restart it, and sends nothing automatically; it points to Actions →
+**Copy worker workflow** for manual paste after closing the dialog.
+
+Actions (`p`) → **Copy worker workflow** calls
 `projects.worker_workflow({ project_id })` and copies the returned workflow
 text for explicit manual paste into an existing manager terminal. The action
 checks clipboard provider availability (`has("clipboard")`) and the actual
 `setreg` return code rather than trusting `pcall`; it never reads clipboard
 contents. On clipboard success (`+`, then `*`) it preserves the unnamed Vim
-register and shows a transient confirmation. When the clipboard provider is
-missing or clipboard writes return nonzero/fail, it falls back to the unnamed
-Vim register and shows a warning with actionable terminal paste guidance:
-press `<C-\><C-n>""pi` in the manager terminal to put that register into the
-terminal. If all writes fail, it reports `clipboard_failed`. The action never
-creates or messages terminals by itself (no auto-send), and errors remain in
-the transient message and Actions → **Status details**. It is disabled when
-no project is selected. If the backend service does not implement
-`worker_workflow`, the action reports `backend_unavailable`. Stale responses
-from before a project/machine switch or refresh are ignored.
+register and shows a transient confirmation stating that nothing was sent
+automatically. When the clipboard provider is missing or clipboard writes
+return nonzero/fail, it falls back to the unnamed Vim register and shows a
+warning with actionable terminal paste guidance: press
+`<C-\><C-n>""pi` in the manager terminal to paste manually; nothing is sent
+automatically. If all writes fail, it reports `clipboard_failed`. The action
+never opens, launches, restarts, connects, or messages terminals by itself;
+errors remain in the transient message and Actions → **Status details**. It is
+disabled when no project is selected. If the backend service does not
+implement `worker_workflow`, the action reports `backend_unavailable`. Stale
+responses from before a project/machine switch or refresh are ignored.
 
-The workflow guides the manager to delegate only when the user authorizes it:
-one persistent process and dedicated safe Git worktree per role, separate
-interactive Herdr terminals (`hc run --bg --json --outlive-parent`), at most
-six active workers, idle-compatible reuse and busy queuing, preserving existing
-changes, distinct live terminal addresses, and completion reports via
-`hc send`. It forbids internal subagents, shell background jobs, nested
-delegation, polling, and automatic work on startup. These are agent
-instructions and cannot force a third-party agent to comply. Verify actual
-terminal identities through Herdr/`hc` rather than trusting reported status.
+#### Ordinary request → Inbox approval → worker verification
+
+The workflow covers the interval between a normal request and explicit
+delegation approval:
+
+- Treat **any implementation request, including a one-line change** (for
+  example a requested font change), as a task to plan and delegate. The
+  manager may inspect, plan, review, and report, but must not edit project
+  files or implement a fallback while waiting for delegation authorization.
+  Leave questions and ordinary chat alone.
+- Publish a scoped Inbox plan with Backend, Frontend, and QA roles, then wait
+  for that exact revision's approval. Approval authorizes dispatch without
+  another user request to “spawn a worker”. For a font change, Frontend
+  implements, Backend reviews with evidence, and QA verifies the result. No
+  worker starts on startup or before approval.
+- After approval, reuse or launch separate persistent Herdr terminals
+  (`hc run --bg --json --outlive-parent`) with one process and a dedicated safe
+  Git worktree per role, explicit interactive agent argv, correct machine and
+  labels, and at most six active workers. Verify live role addresses, assigned
+  worktrees, and project labels through Herdr/`hc` before reporting a worker
+  started; report exact addresses and surface launch failures as blockers.
+  Never fall back silently to manager edits or internal subagents. Preserve the
+  six-worker cap and existing safeguards: idle-compatible reuse, busy queuing,
+  preserving existing changes, distinct live terminal addresses per worker, no
+  nested delegation, shell background jobs, or polling, and completion reports
+  via `hc send`.
+- If an implementation request is already approved, act only on that confirmed
+  Inbox revision; if the plan is rejected or revised, publish/update the plan
+  and wait for the new exact revision rather than dispatching.
+
+Failure recovery: if a plan is rejected, revised to a new revision, a worker
+launch fails, live-address verification fails, the manager/worker is blocked or
+missing, labels/worktrees do not match, a worktree is dirty or unsafe, the
+worker cap is reached, or a remote/auth error occurs, stop that step, preserve
+all sessions, worktrees, and existing changes, report the exact failure and
+evidence to the user, and ask for a decision. Never silently replace, relabel,
+kill, duplicate, or interrupt sessions, and never fall back to manager edits or
+internal subagents. There is no automatic migration of existing background
+jobs, service start, repository policy-file edit, deployment, or merge.
 
 A worker is missing when its row is absent after `r`/project refresh and
 `hc ls --json --label herdr.project=<project-id> --label herdr.role=worker`
 does not show a live (non-finished) terminal with the expected
 `herdr.worker-role`, agent/model labels, and distinct address. The sidebar can
 show `No agents yet` or omit a role while other workers render; do not relabel,
-interrupt, or replace a live session to fix discovery. There is no automatic
-migration of existing background jobs, and no automatic service start,
-repository policy-file edit, deployment, or merge.
+interrupt, or replace a live session to fix discovery.
+
+These workflow instructions guide manager behavior, but third-party managers
+control their own tools and choices: prompt instructions and fixture-based
+frontend tests cannot prove live agent compliance. Verify actual terminal
+identities, labels, worktrees, and addresses through Herdr/`hc` rather than
+trusting reported status.
 
 ## Inbox, Dashboard, and PRs
 
@@ -1234,7 +1287,7 @@ Common issues:
 | SSH project/manager/shell failures | Ensure the machine is listed and connected; run `hc machine login <label>` after a `needs_login` error; check `hc` version supports `--on` and JSON output. Errors show transiently near the terminal with `kind`, `message`, hint/run details and remain in Actions → **Status details** (plus any open dialog). |
 | Manager not found / duplicate manager concern | Ensure the manager terminal is live and labelled `herdr.project=<plugin registry project-id>` plus exact `herdr.role=manager` (and optional kind/agent labels). Discovery queries those exact labels: when returned label metadata is present/nonempty, both are verified and other project IDs/roles are skipped; compact rows with absent/empty labels from that filtered query are trusted. Finished terminals are ignored. `projects.workers` result `manager` is authoritative in the sidebar; compact manager sessions are a fallback. `projects.launch_manager` reconnects to a matching live manager; relaunch/refresh with `r`. Live sessions for the selected machine can always be attached directly from Actions → **Attach session**. |
 | Worker missing from Agents | Confirm the worker is live (not finished) and labelled `herdr.project=<project-id>` plus exact `herdr.role=worker` (and optional `herdr.worker-role=backend|frontend|qa`); project id is the generated id in `projects.json`, not the name. When returned label metadata is nonempty the backend verifies it and rejects conflicting project IDs/roles; compact rows with absent/empty labels from the filtered query are trusted, while sidebar records with conflicting explicit project IDs are discarded. The second agent line shows `status · role · agent [· model]` when available (missing metadata is omitted); see [Worker discovery and label limitations](#worker-discovery-and-label-limitations). Missing row means Herdr/hc is not returning a live terminal with the expected labels/address after `r`; verify with `hc ls --json --label herdr.project=<id> --label herdr.role=worker`, then press `r` or reselect the project. Do not relabel or replace live sessions; the plugin does not spawn workers itself. |
-| Copy worker workflow unavailable / failed | Ensure a project is selected (the Actions entry is disabled without one) and that the backend implements `projects.worker_workflow({ project_id })`; a missing method reports `backend_unavailable`. If `has("clipboard")` is 0 or clipboard writes fail, the workflow is placed in the unnamed Vim register with a warning; paste it in the manager terminal with `<C-\><C-n>""pi`. If every write fails, the error kind is `clipboard_failed`. Errors stay transient and in Actions → **Status details**. The action only copies text for explicit manual paste into an existing manager; it never reads clipboard contents or auto-sends into reconnected sessions. |
+| Copy worker workflow unavailable / failed | Ensure a project is selected (the Actions entry is disabled without one) and that the backend implements `projects.worker_workflow({ project_id })`; a missing method reports `backend_unavailable`. If `has("clipboard")` is 0 or clipboard writes fail, the workflow is placed in the unnamed Vim register with a warning; paste it in the manager terminal with `<C-\><C-n>""pi`. If every write fails, the error kind is `clipboard_failed`. Errors stay transient and in Actions → **Status details**. The action only copies text for explicit manual paste into an existing manager; it never reads clipboard contents, auto-sends into reconnected sessions, or restarts a manager. Reconnecting an existing manager preserves its session and instructions; the Manager setup dialog points to Actions → **Copy worker workflow** for manual paste. |
 | Inbox unavailable / stale / decided / delivered / uncertain / send failed | Inbox requires a selected project and backend `inbox` methods (`list`, `read`, `respond`); missing methods show `backend_unavailable` with retry (`r`). Stale/superseded messages, existing decisions, mismatched revision/recipient/plan, blank replies, and repeated confirms are blocked. `err.kind=state_error` with `sent=true, delivered=true, uncertain=false, decision` shows Delivered or Already delivered + decision, warns if inbox state persistence failed, and stays blocked without retry encouragement. Uncertain delivery (`uncertain_delivery` with `sent=false, uncertain=true`, timeouts, malformed/missing success payloads) blocks and instructs checking the manager terminal before any further action; malformed payloads never claim nothing was sent. Only explicit definitive failures report nothing was sent and require refresh (`r`) before a new preview+confirm. Backend revalidates the live manager/revision and guards duplicate/uncertain decisions across restarts; no auto-retry. The watcher runs only while the workspace tab is active (`inbox_refresh_ms`; 0 disables), suspends outside the workspace tab, resumes on re-entry, and stops on close. |
 | Dashboard unavailable / unknown / zero / attach unavailable | `Dashboard unavailable` means backend `available = false` (often offline/unsupported project) and is distinct from `Dashboard data unknown` (missing payload) and an available `Workers: 0 total · 0 needs approval` list. Attach requires the selected manager/worker to have a live terminal address; otherwise attach is disabled. Press `r` to refresh. |
 | PRs failed / empty / not worker-marked | PRs require the authenticated GitHub CLI (`gh`) for the project repository and backend `pulls.list`/`pulls.get`; it is read-only and never mutates PRs. `gh` auth/offline errors show kind/message/Hint/Run with `r` retry. A PR is flagged `[worker]` only from Herdr markers (`worker`/`assignment` fields, `<!-- herdr-pr project=<id> worker=<role> assignment=<id> -->`, `HERDR_PR` JSON, or body/branch/title `herdr.worker-role`/`herdr.assignment` markers); worker detection does not change GitHub data. |
@@ -1274,7 +1327,7 @@ Contract:
 | `projects.add` | `{ name, path, machine_id }` | `project` record; validates/normalizes path (stored local path is normalized absolute preserving symlinks; realpath is used for duplicate detection, not storage), rejects duplicate name/path, persists atomically. |
 | `projects.launch_manager` | `{ project_id, agent_kind?, model? }` | `{ manager = session, launched = boolean, reconnected = boolean }`; reconnects if a live manager matches the exact project/role label query. |
 | `projects.workers` | `{ project_id }` | `{ workers = { session, ... }, manager? = session }`; live workers from `hc ls --json --label herdr.project=<id> --label herdr.role=worker` plus optional live manager. Present/nonempty returned labels must match exactly; compact rows with absent/empty labels from the filtered query are trusted. `manager` is authoritative for the sidebar manager row; compact manager sessions are a fallback. Workers keep `role = "worker"` and may include `worker_role` from `herdr.worker-role`; the sidebar second line shows `status · role · agent [· model]` using available metadata (missing values omitted). |
-| `projects.worker_workflow` | `{ project_id }` | `{ text = string }` project-specific delegation instructions for manual copying/submission to existing managers (fresh manager launches receive the workflow directly from the backend). Errors use normalized `cb(err, nil)`; missing method is `backend_unavailable`. Frontend copy action never reads clipboard contents, auto-pastes, or messages sessions. |
+| `projects.worker_workflow` | `{ project_id }` | `{ text = string }` project-specific delegation instructions for manual copying/submission to existing managers (fresh manager launches receive the workflow directly from the backend). The workflow covers the normal request → Inbox plan approval → worker verification flow, including the rule that managers plan/delegate rather than edit project files while awaiting approval, scoped Backend/Frontend/QA roles, reuse/launch verification, blockers, and failure recovery. Errors use normalized `cb(err, nil)`; missing method is `backend_unavailable`. Frontend copy action never reads clipboard contents, auto-pastes, restarts a manager, or messages sessions. |
 | `sessions.list` | `{ machine_id? }` | `{ sessions = { session, ... } }`; live (non-finished) terminals normalized, optionally filtered by `machine_id` (parsed from address prefix when needed). Actions → **Attach session** calls this fresh for the selected machine and lists all roles, including unrelated shells. |
 | `sessions.create` | `{ machine_id?, cwd?, title? }` | `session` record for a new persistent shell terminal (labels `herdr.kind=shell`, `herdr.title=<title>`; uses `--on` for non-local). |
 | `sessions.attach_info` | `{ id }` | `{ session = session, attach = { argv, command, detach_key = "ctrl+\\", persistent = true, id } }` from `hc get`. |
@@ -1353,12 +1406,18 @@ unavailable/failure retry states, source/fallback display, normalized failure
 kinds and interactive login Run guidance, missing service, stale-result
 guards across agent/project/machine/dialog changes, selected-ID validation and
 free-text rejection, Agent default omission, exact launch payload, reconnect
-and running-worker attachment preservation, Actions worker-workflow explicit
-copy (keyboard focus/flow, isolated fake clipboard preserving user clipboard,
-success preserving unnamed register, nonzero returns, thrown errors, missing
-provider, total failure `clipboard_failed`, no clipboard reads, manual/no
-auto-send, disabled without project, backend errors/missing service, stale
-responses), sidebar role/agent/model/status display with
+and running-worker attachment preservation, Manager setup reconnect guidance
+(reconnect preserves existing session/instructions without restarting or
+auto-sending; points to Actions → Copy worker workflow for manual paste;
+narrow 40x20/40x16/80x24/120x30 layouts keep dialog borders, wrapped guidance,
+focus/navigation, and zero launch/workflow/send/clipboard side effects),
+Actions worker-workflow explicit copy (keyboard focus/flow, isolated fake
+clipboard preserving user clipboard, success preserving unnamed register,
+warnings/success state that nothing was sent automatically, nonzero returns,
+thrown errors, missing provider, total failure `clipboard_failed`, no
+clipboard reads, manual/no auto-send/restart/attachment, disabled without
+project, backend errors/missing service, stale responses), sidebar
+role/agent/model/status display with
 missing metadata and `r` refresh, attachment by worker address with distinct
 tabs, reopening existing tabs, detach-only closing, project scoping/switching
 and reopen persistence, Inbox top-entry/Actions counts and watcher stop on
@@ -1388,10 +1447,12 @@ Implemented features:
 - Local/SSH project registration with path validation, duplicate prevention,
   normalized absolute path storage (local symlinks preserved; realpath used
   for duplicate detection/UI matching), and restart persistence.
-- Manager launch/reconnect without duplicates; worker discovery by labels and
-  role metadata; Actions copy of project worker workflow for existing managers;
-  persistent shell and worker terminals with distinct attachments and
-  detach-only lifecycle that never kills sessions.
+- Manager launch/reconnect without duplicates or auto-sent instructions;
+  reconnect guidance preserving existing sessions/instructions; worker
+  discovery by labels and role metadata; request → Inbox approval → worker
+  verification guidance; Actions copy of project worker workflow for existing
+  managers; persistent shell and worker terminals with distinct attachments
+  and detach-only lifecycle that never kills sessions.
 - Project management views: Inbox read/decision workflow with explicit
   confirmed previews and stale/mismatch/duplicate guards; Dashboard manager/
   worker counts, roles, models, states, approvals, and attach-by-address;

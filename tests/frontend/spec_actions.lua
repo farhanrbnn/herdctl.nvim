@@ -347,6 +347,8 @@ test("Actions copies worker workflow explicitly for manual submission to existin
   state.worker_workflow = workflow
   local ws = h.open_workspace(services, "/tmp/herdr-demo")
   local workspace = require("herdrctl.ui.workspace")
+  local sessions_before = #state.sessions
+  h.assert_contains(h.explorer_text(ws), "demo manager")
   vim.fn.setreg('"', "sentinel-quote", "c")
 
   local menu = open_root(ws)
@@ -373,10 +375,20 @@ test("Actions copies worker workflow explicitly for manual submission to existin
   h.assert_equals(vim.fn.getreg('"'), "sentinel-quote",
     "clipboard copy must preserve the unnamed register")
   h.assert_equals(#h.clipboard_reads(), 0, "workflow copy must not read clipboard contents")
-  h.assert_contains(workspace.get_state().status.message, "Worker workflow copied to clipboard")
+  local copy_status = workspace.get_state().status.message
+  h.assert_contains(copy_status, "Worker workflow copied to clipboard")
+  h.assert_contains(copy_status, "paste it manually into the manager terminal")
+  h.assert_contains(copy_status, "Nothing was sent automatically")
   h.assert_contains(h.transient_text(workspace.get_state()), "Worker workflow copied")
-  h.assert_equals(fixtures.count_calls(calls, "projects", "launch_manager"), 0)
+  h.assert_equals(fixtures.count_calls(calls, "projects", "launch_manager"), 0,
+    "workflow copy must not restart or reconnect a manager")
   h.assert_equals(fixtures.count_calls(calls, "sessions", "create"), 0)
+  h.assert_equals(fixtures.count_calls(calls, "sessions", "close"), 0)
+  h.assert_equals(fixtures.count_calls(calls, "sessions", "attach_info"), 0)
+  h.assert_equals(fixtures.count_calls(calls, "inbox", "respond"), 0,
+    "workflow copy must not auto-send workflow or any message to a manager")
+  h.assert_equals(#state.sessions, sessions_before, "existing manager session stays untouched")
+  h.assert_contains(h.explorer_text(workspace.get_state()), "demo manager")
   h.assert_equals(#workspace.get_state().terminals, 0,
     "workflow copy must not open or paste into a terminal automatically")
 
@@ -494,6 +506,8 @@ test("worker workflow clipboard fallback and failure modes are reported accurate
   h.assert_contains(current.status.message, "Clipboard unavailable")
   h.assert_contains(current.status.message, "Vim register")
   h.assert_contains(current.status.message, '<C-\\><C-n>""pi')
+  h.assert_contains(current.status.message, "paste manually")
+  h.assert_contains(current.status.message, "Nothing was sent automatically")
   h.assert_contains(h.transient_text(current), "Warning: Clipboard unavailable")
   h.assert_equals(register_calls(), { "+=1", "*=1", '"=0' })
   h.assert_equals(#h.clipboard_copies(), 0)
@@ -562,6 +576,10 @@ test("worker workflow clipboard fallback and failure modes are reported accurate
   h.assert_equals(#h.clipboard_copies(), 0)
   h.assert_equals(#h.clipboard_reads(), 0)
   h.assert_equals(#workspace.get_state().terminals, 0)
+  h.assert_equals(fixtures.count_calls(calls, "projects", "launch_manager"), 0)
+  h.assert_equals(fixtures.count_calls(calls, "sessions", "create"), 0)
+  h.assert_equals(fixtures.count_calls(calls, "sessions", "attach_info"), 0)
+  h.assert_equals(fixtures.count_calls(calls, "inbox", "respond"), 0)
 end)
 
 test("stale worker workflow responses are ignored across project switches", function()

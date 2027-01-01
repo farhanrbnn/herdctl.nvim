@@ -325,6 +325,31 @@ local function picker_model_is_listed(form, value)
   return false
 end
 
+local function wrap_info_value(label, text, width)
+  local prefix_width = model.display_width(tostring(label) .. ": ")
+  local visible_width = math.max(8, width or 66)
+  local output = {}
+  local first_line = true
+  for _, raw_line in ipairs(vim.split(tostring(text or ""), "\n", { plain = true })) do
+    local limit = first_line and math.max(8, visible_width - prefix_width) or visible_width
+    local current = ""
+    for word in raw_line:gmatch("%S+") do
+      local candidate = current == "" and word or (current .. " " .. word)
+      if current ~= "" and model.display_width(candidate) > limit then
+        table.insert(output, current)
+        current = word
+        first_line = false
+        limit = visible_width
+      else
+        current = candidate
+      end
+    end
+    table.insert(output, current)
+    first_line = false
+  end
+  return table.concat(output, "\n")
+end
+
 function M.open_manager_setup(ws, ctx)
   ctx = ctx or {}
   local project = ctx.project
@@ -351,12 +376,30 @@ function M.open_manager_setup(ws, ctx)
     },
   }
   if existing_manager then
+    local modal_width = math.min(
+      66,
+      math.max(20, vim.o.columns - 4),
+      math.max(1, vim.o.columns - 2)
+    )
     table.insert(fields, {
       name = "manager",
       label = "Manager",
       type = "info",
       readonly = true,
-      value = model.agent_display(existing_manager),
+      value = wrap_info_value("Manager", model.agent_display(existing_manager), modal_width),
+    })
+    local reconnect_guidance = table.concat({
+      "Reconnect preserves this session and its existing instructions without restarting it; no workflow is auto-sent.",
+      "Close this dialog, then use:",
+      "Actions → Copy worker workflow",
+      "to paste manually.",
+    }, "\n")
+    table.insert(fields, {
+      name = "reconnect",
+      label = "Reconnect",
+      type = "info",
+      readonly = true,
+      value = wrap_info_value("Reconnect", reconnect_guidance, modal_width),
     })
   end
   table.insert(fields, {

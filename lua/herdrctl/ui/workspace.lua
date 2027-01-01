@@ -2659,11 +2659,17 @@ function M.copy_worker_workflow()
         ws,
         "warn",
         "Clipboard unavailable; worker workflow copied to Vim register \". "
-          .. "In the manager terminal, press <C-\\><C-n>\"\"pi to paste"
+          .. "In the manager terminal, press <C-\\><C-n>\"\"pi to paste manually. "
+          .. "Nothing was sent automatically."
       )
       return
     end
-    set_status(ws, "success", "Worker workflow copied to clipboard; paste it into an existing manager")
+    set_status(
+      ws,
+      "success",
+      "Worker workflow copied to clipboard; paste it manually into the manager terminal. "
+        .. "Nothing was sent automatically."
+    )
   end)
   return true
 end
