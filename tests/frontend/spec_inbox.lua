@@ -556,6 +556,192 @@ test("Inbox blocks stale, decided and mismatched actions and never retries uncer
   h.assert_equals(ws.status.kind, "success")
 end)
 
+test("Inbox renders multiline timeout errors with a note safely and keeps uncertain guidance visible", function()
+  local function flatten(text)
+    local value = tostring(text or ""):gsub("%s+", " ")
+    return (value:gsub("^%s+", ""):gsub("%s+$", ""))
+  end
+
+  local function open_slow_approve_preview()
+    local services, state, calls = fixtures.make()
+    state.inbox = {
+      unread_count = 1,
+      urgent_count = 0,
+      messages = {
+        {
+          id = "msg-plan",
+          planId = "plan-1",
+          kind = "plan",
+          title = "Plan alpha",
+          priority = "action",
+          managerTerminal = "t-manager",
+          unread = true,
+          stale = false,
+          decision = nil,
+          revision_token = "rev-plan-1",
+          body = "Plan body.",
+        },
+      },
+    }
+    local ws = h.open_workspace(services, "/tmp/herdr-demo")
+    local workspace = require("herdrctl.ui.workspace")
+    h.wait_for(1500, function()
+      return ws.inbox ~= nil and ws.inbox.loaded == true
+    end, "summary loads for timeout case")
+    workspace.open_inbox()
+    local screen = wait_inbox(ws, { loaded = true })
+    h.feed("<CR>")
+    wait_inbox(ws, { mode = "detail", detail = true })
+    h.feed("a")
+    wait_inbox(ws, { mode = "compose" })
+    h.feed("eSlow approve<Esc>")
+    h.wait_for(1000, function()
+      return screen.inbox.editing == false and screen.inbox.note == "Slow approve"
+    end, "slow approve note commits")
+    h.feed("s")
+    wait_inbox(ws, { mode = "preview" })
+    return services, state, calls, ws, screen
+  end
+
+  for _, separator in ipairs({ "\n", "\r\n", "\r" }) do
+    local _, state, calls, ws, screen = open_slow_approve_preview()
+    local preview = dialog_lines(ws)
+    h.assert_contains(preview,
+      "[HERDR INBOX ACTION] message=msg-plan plan=plan-1 action=approve")
+    h.assert_contains(preview, "Tech Lead note: Slow approve")
+    h.assert_equals(screen.inbox.preview_wire,
+      "[HERDR INBOX ACTION] message=msg-plan plan=plan-1 action=approve\nTech Lead note: Slow approve",
+      "preview wire keeps its exact newline layout")
+    local message = "hc send t-manager [HERDR INBOX ACTION] message=msg-plan plan=plan-1 action=approve"
+      .. separator .. "Tech Lead note: Slow approve timed out after 150 ms"
+    local hint = "The Herdr command did not finish in time; retry or check the machine connection."
+    state.errors["inbox.respond"] = {
+      kind = "timeout",
+      message = message,
+      hint = hint,
+      sent = false,
+      delivered = false,
+      uncertain = true,
+      delivery_uncertain = true,
+      reservation_status = "uncertain",
+      action = "approve",
+      message_id = "msg-plan",
+      plan_id = "plan-1",
+      revision_token = "rev-plan-1",
+    }
+    h.feed("s")
+    h.wait_for(1000, function()
+      return fixtures.count_calls(calls, "inbox", "respond") == 1
+        and screen.inbox.respond_error ~= nil
+        and screen.inbox.submitting == false
+    end, "integrated timer timeout arrives")
+    local lines = api.nvim_buf_get_lines(screen.buf, 0, -1, false)
+    local text = table.concat(lines, "\n")
+    for _, line in ipairs(lines) do
+      h.assert_equals(line:find("[\r\n]"), nil,
+        "multiline timeout buffer line must not embed line breaks")
+    end
+    local flat = flatten(text)
+    h.assert_contains(flat,
+      "Error [timeout]: hc send t-manager [HERDR INBOX ACTION] message=msg-plan plan=plan-1 action=approve Tech Lead note: Slow approve timed out after 150 ms")
+    h.assert_contains(flat, "Hint: " .. hint)
+    h.assert_contains(text,
+      "Delivery outcome uncertain; check the manager terminal before any further action.")
+    h.assert_contains(text, "Esc/q back · no automatic retry")
+    h.assert_equals(text:find("Sending...", 1, true), nil,
+      "timeout must clear Sending state")
+    h.assert_equals(text:find("nothing was sent", 1, true), nil,
+      "uncertain timeout must not claim nothing was sent")
+    h.assert_equals(text:find("refresh required before another attempt", 1, true), nil,
+      "uncertain timeout must not encourage retry")
+    h.assert_equals(screen.inbox.mode, "preview")
+    h.assert_false(screen.inbox.submitting)
+    h.assert_equals(api.nvim_get_current_win(), screen.win, "failed send keeps dialog focus")
+    local respond = fixtures.calls_for(calls, "inbox", "respond")
+    h.assert_equals(#respond, 1)
+    h.assert_equals(respond[1].input, {
+      project_id = "p-demo",
+      id = "msg-plan",
+      planId = "plan-1",
+      managerTerminal = "t-manager",
+      revision_token = "rev-plan-1",
+      action = "approve",
+      note = "Slow approve",
+      confirmed = true,
+    }, "wire input and note stay unchanged")
+    h.feed("s")
+    h.wait_pending(80)
+    h.assert_equals(fixtures.count_calls(calls, "inbox", "respond"), 1,
+      "repeated confirm after uncertain timeout must not call backend again")
+    h.assert_equals(screen.inbox.mode, "preview", "repeated confirm stays blocked")
+    h.feed("<Esc>")
+    wait_inbox(ws, { mode = "detail" })
+    h.assert_contains(dialog_lines(ws), "Actions disabled: delivery outcome is uncertain.")
+    h.assert_contains(dialog_lines(ws),
+      "Check the manager terminal (t-manager) before any further action.")
+    h.feed("r")
+    wait_inbox(ws, { mode = "detail", detail = true })
+    h.assert_contains(dialog_lines(ws), "Actions disabled: delivery outcome is uncertain.")
+    h.feed("a")
+    h.wait_pending(50)
+    h.assert_equals(screen.inbox.mode, "detail", "uncertain timeout stays blocked after refresh")
+    h.assert_equals(fixtures.count_calls(calls, "inbox", "respond"), 1)
+    vim.cmd("HerdrClose")
+  end
+end)
+
+test("Inbox renders multiline loading errors, hints and recovery commands safely and retries", function()
+  local function flatten(text)
+    local value = tostring(text or ""):gsub("%s+", " ")
+    return (value:gsub("^%s+", ""):gsub("%s+$", ""))
+  end
+
+  local services, state = fixtures.make()
+  state.inbox = sample_inbox()
+  local ws = h.open_workspace(services, "/tmp/herdr-demo")
+  local workspace = require("herdrctl.ui.workspace")
+  h.wait_for(1500, function()
+    return ws.inbox ~= nil and ws.inbox.loaded == true
+  end, "summary loads for multiline list error")
+  local message = "Inbox backend failed\r\nSecond line of the failure " .. string.rep("detail ", 10)
+  local hint = "Check backend status\r\n" .. string.rep("hint detail ", 10)
+  local run = "hc inbox list\r\n" .. string.rep("hc inbox inspect ", 8)
+  state.errors["inbox.list"] = {
+    kind = "backend_unavailable",
+    message = message,
+    hint = hint,
+    interactive_command = run,
+  }
+  workspace.open_inbox()
+  h.wait_for(1500, function()
+    return ws.dialog ~= nil and ws.dialog.inbox ~= nil
+      and ws.dialog.inbox.loading == false and ws.dialog.inbox.error ~= nil
+  end, "multiline inbox list error arrives")
+  local screen = ws.dialog
+  h.assert_equals(api.nvim_get_current_win(), screen.win, "inbox list error keeps focus")
+  local lines = api.nvim_buf_get_lines(screen.buf, 0, -1, false)
+  local text = table.concat(lines, "\n")
+  local width = require("herdrctl.ui.model").display_width
+  for _, line in ipairs(lines) do
+    h.assert_equals(line:find("[\r\n]"), nil, "no embedded line breaks in inbox error")
+    h.assert_true(width(line) <= screen.width, "wrapped inbox error line fits dialog width")
+  end
+  local flat = flatten(text)
+  h.assert_contains(flat, flatten("Error [backend_unavailable]: " .. message))
+  h.assert_contains(flat, flatten("Hint: " .. hint))
+  h.assert_contains(flat, flatten("Run: " .. run))
+  h.assert_contains(text, "r retry · Esc/q close")
+  h.assert_equals(ws.last_error.kind, "backend_unavailable")
+  state.errors["inbox.list"] = nil
+  h.feed("r")
+  wait_inbox(ws, { loaded = true, message = "inbox list retry recovers" })
+  h.assert_equals(screen.inbox.error, nil)
+  h.assert_equals(ws.last_error, nil)
+  h.assert_contains(dialog_lines(ws), "Unread: 2 · Urgent: 1")
+  h.assert_equals(api.nvim_get_current_win(), screen.win)
+  vim.cmd("HerdrClose")
+end)
+
 test("Inbox reports state_error delivery states and distinguishes uncertain or malformed outcomes", function()
   local function open_action_case()
     local services, state, calls = fixtures.make()

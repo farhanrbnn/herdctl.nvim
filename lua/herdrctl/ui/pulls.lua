@@ -8,20 +8,9 @@ local function workspace()
   return require("herdrctl.ui.workspace")
 end
 
-local function append_error(lines, err)
+local function append_error(lines, err, width)
   err = backend.normalize_error(err) or { kind = "error", message = "Unknown error" }
-  table.insert(lines, string.format("Error [%s]: %s", tostring(err.kind or "error"), tostring(err.message or "")))
-  if type(err.hint) == "string" and err.hint ~= "" then
-    table.insert(lines, "Hint: " .. err.hint)
-  end
-  local interactive = type(err.interactive) == "table" and err.interactive or {}
-  local run = err.interactive_command
-  if (type(run) ~= "string" or run == "") and type(interactive.command) == "string" then
-    run = interactive.command
-  end
-  if type(run) == "string" and run ~= "" then
-    table.insert(lines, "Run: " .. run)
-  end
+  dialog.append_error_lines(lines, err, width)
 end
 
 local function checks_summary(checks)
@@ -262,7 +251,7 @@ function M.open(ws, project, opts)
         add(clip("Esc/q close"))
       elseif state.error then
         add("")
-        append_error(lines, state.error)
+        append_error(lines, state.error, width)
         add("")
         add(clip("r retry · Esc/q close"))
       elseif #state.pulls == 0 then
@@ -318,7 +307,7 @@ function M.open(ws, project, opts)
         add(clip("Esc/q back"))
       elseif state.detail_error then
         add("")
-        append_error(lines, state.detail_error)
+        append_error(lines, state.detail_error, width)
         add("")
         add(clip("r retry · Esc/q back"))
       elseif state.detail then

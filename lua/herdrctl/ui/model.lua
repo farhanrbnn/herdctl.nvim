@@ -806,7 +806,8 @@ function M.wrap_text(text, width, prefix)
   local function flush(line)
     table.insert(out, prefix .. line)
   end
-  for _, raw_line in ipairs(vim.split(text_value(text), "\n", { plain = true })) do
+  local normalized = text_value(text):gsub("\r\n", "\n"):gsub("\r", "\n")
+  for _, raw_line in ipairs(vim.split(normalized, "\n", { plain = true })) do
     if raw_line == "" then
       flush("")
     else

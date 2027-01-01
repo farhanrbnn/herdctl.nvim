@@ -52,6 +52,40 @@ local function wait_dialog_closed(ws)
   end, "dialog closes")
 end
 
+local function flatten(text)
+  local value = tostring(text or ""):gsub("%s+", " ")
+  return (value:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function assert_no_raw_newlines(lines, label)
+  for _, line in ipairs(lines) do
+    h.assert_equals(line:find("[\r\n]"), nil, label .. ": line must not embed line breaks")
+  end
+end
+
+local function visual_row_highlighted(buf, line_number)
+  local ns = api.nvim_get_namespaces()["herdrctl-dialog"]
+  if not ns then
+    return false
+  end
+  local marks = api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
+  for _, mark in ipairs(marks) do
+    if mark[2] == line_number - 1 and mark[4] and mark[4].line_hl_group == "Visual" then
+      return true
+    end
+  end
+  return false
+end
+
+local function selected_row_line(screen)
+  for line_number, index in pairs(screen.pulls.row_lines or {}) do
+    if index == screen.pulls.selected then
+      return line_number
+    end
+  end
+  return nil
+end
+
 local function sample_pulls()
   return {
     {
@@ -323,7 +357,9 @@ test("PRs handle loading, empty, failure, retry and missing service states", fun
   screen = wait_pulls(ws, { error = true, message = "missing pulls service error" })
   text = dialog_lines(ws)
   h.assert_contains(text, "Error [backend_unavailable]:")
-  h.assert_contains(text, "Backend service 'pulls' does not implement 'list()'")
+  local normalized_text = (text:gsub("%s+", " "))
+  h.assert_contains(normalized_text,
+    "Error [backend_unavailable]: Backend service 'pulls' does not implement 'list()'")
   h.assert_contains(text, "pulls")
   h.assert_contains(text, "r retry")
   h.assert_true(screen.pulls.error ~= nil)
@@ -335,6 +371,128 @@ test("PRs handle loading, empty, failure, retry and missing service states", fun
   h.assert_contains(dialog_lines(ws), "No pull requests.")
   h.assert_equals(screen.pulls.error, nil)
   h.assert_equals(ws.last_error, nil)
+end)
+
+test("PRs render multiline list and detail errors, hints and recovery commands safely", function()
+  local services, state, calls = fixtures.make()
+  state.pulls = sample_pulls()
+  local ws = h.open_workspace(services, "/tmp/herdr-demo")
+  local workspace = require("herdrctl.ui.workspace")
+
+  local list_message = "gh failed\r\nList request could not complete " .. string.rep("detail ", 10)
+  local list_hint = "Authenticate gh\r\n" .. string.rep("hint detail ", 10)
+  local list_run = "gh auth login\r\n" .. string.rep("gh auth status ", 8)
+  state.errors["pulls.list"] = {
+    kind = "gh_failed",
+    message = list_message,
+    hint = list_hint,
+    interactive_command = list_run,
+  }
+  workspace.open_pulls()
+  local screen = wait_pulls(ws, { error = true, message = "multiline PR list error arrives" })
+  h.assert_equals(api.nvim_get_current_win(), screen.win, "PR list error keeps focus")
+  local lines = api.nvim_buf_get_lines(screen.buf, 0, -1, false)
+  local width = require("herdrctl.ui.model").display_width
+  assert_no_raw_newlines(lines, "PR list error")
+  for _, line in ipairs(lines) do
+    h.assert_true(width(line) <= screen.width, "wrapped PR list error line fits dialog width")
+  end
+  local text = table.concat(lines, "\n")
+  local flat = flatten(text)
+  h.assert_contains(flat, flatten("Error [gh_failed]: " .. list_message))
+  h.assert_contains(flat, flatten("Hint: " .. list_hint))
+  h.assert_contains(flat, flatten("Run: " .. list_run))
+  h.assert_contains(text, "r retry · Esc/q close")
+  h.assert_true(screen.pulls.error ~= nil)
+  h.assert_equals(ws.last_error.kind, "gh_failed")
+  h.assert_equals(ws.last_error.context, "pulls.list")
+  h.assert_equals(fixtures.count_calls(calls, "pulls", "list"), 1)
+
+  state.errors["pulls.list"] = nil
+  h.feed("r")
+  screen = wait_pulls(ws, { list_loaded = true, message = "PR list retry recovers" })
+  h.assert_equals(screen.pulls.error, nil)
+  h.assert_equals(ws.last_error, nil)
+  h.assert_contains(dialog_lines(ws), "Pull requests: 3 (read-only)")
+  h.assert_equals(fixtures.count_calls(calls, "pulls", "list"), 2)
+  h.assert_equals(api.nvim_get_current_win(), screen.win, "PR list retry keeps focus")
+  h.assert_equals(screen.pulls.selected, 1)
+  local selected_line = selected_row_line(screen)
+  h.assert_true(selected_line ~= nil, "selected PR row line exists")
+  h.assert_equals(api.nvim_win_get_cursor(screen.win)[1], selected_line)
+  h.assert_true(visual_row_highlighted(screen.buf, selected_line),
+    "selected PR row highlight preserved after retry")
+
+  h.feed("j")
+  h.assert_equals(screen.pulls.selected, 2)
+  h.assert_equals(screen.pulls.selected_id, 13)
+  local second_line = selected_row_line(screen)
+  h.assert_equals(api.nvim_win_get_cursor(screen.win)[1], second_line)
+  h.assert_true(visual_row_highlighted(screen.buf, second_line),
+    "moved PR selection highlight preserved")
+
+  local detail_message = "gh detail failed\r\nSecond detail line " .. string.rep("detail ", 6)
+    .. "\rThird line after lone CR"
+  local detail_hint = "Check repository access\r\n" .. string.rep("access detail ", 8)
+  local detail_run = "gh pr view 13\r\n" .. string.rep("gh api repos ", 8)
+  state.errors["pulls.get"] = {
+    kind = "gh_failed",
+    message = detail_message,
+    hint = detail_hint,
+    interactive_command = detail_run,
+  }
+  h.feed("<CR>")
+  h.wait_for(2000, function()
+    local dialog = ws.dialog
+    return dialog ~= nil and dialog.pulls ~= nil
+      and dialog.pulls.mode == "detail"
+      and dialog.pulls.detail_loading == false
+      and dialog.pulls.detail_error ~= nil
+  end, "multiline PR detail error arrives")
+  screen = ws.dialog
+  h.assert_equals(api.nvim_get_current_win(), screen.win, "PR detail error keeps focus")
+  lines = api.nvim_buf_get_lines(screen.buf, 0, -1, false)
+  assert_no_raw_newlines(lines, "PR detail error")
+  for _, line in ipairs(lines) do
+    h.assert_true(width(line) <= screen.width, "wrapped PR detail error line fits dialog width")
+  end
+  text = table.concat(lines, "\n")
+  flat = flatten(text)
+  h.assert_contains(flat, flatten("Error [gh_failed]: " .. detail_message))
+  h.assert_contains(flat, flatten("Hint: " .. detail_hint))
+  h.assert_contains(flat, flatten("Run: " .. detail_run))
+  h.assert_contains(text, "r retry · Esc/q back")
+  h.assert_true(screen.pulls.detail_error ~= nil)
+  h.assert_equals(ws.last_error.kind, "gh_failed")
+  h.assert_equals(ws.last_error.context, "pulls.get")
+  h.assert_equals(screen.pulls.selected, 2)
+  h.assert_equals(screen.pulls.selected_id, 13)
+  h.assert_equals(fixtures.count_calls(calls, "pulls", "get"), 1)
+
+  state.errors["pulls.get"] = nil
+  h.feed("r")
+  screen = wait_pulls(ws, { detail_loaded = true, message = "PR detail retry recovers" })
+  h.assert_equals(screen.pulls.detail_error, nil)
+  h.assert_equals(ws.last_error, nil)
+  h.assert_equals(screen.pulls.detail.number, 13)
+  text = dialog_lines(ws)
+  h.assert_contains(text, "#13 Fix docs")
+  h.assert_contains(text, "URL: https://github.com/acme/demo/pull/13")
+  h.assert_equals(fixtures.count_calls(calls, "pulls", "get"), 2)
+  h.assert_equals(api.nvim_get_current_win(), screen.win, "PR detail retry keeps focus")
+
+  h.feed("<Esc>")
+  screen = wait_pulls(ws, { list_loaded = true, message = "back to PR list after detail retry" })
+  h.assert_equals(screen.pulls.selected, 2)
+  h.assert_equals(screen.pulls.selected_id, 13)
+  selected_line = selected_row_line(screen)
+  h.assert_equals(selected_line, second_line)
+  h.assert_equals(api.nvim_win_get_cursor(screen.win)[1], selected_line)
+  h.assert_true(visual_row_highlighted(screen.buf, selected_line),
+    "PR selection and highlight survive detail error and retry")
+  h.assert_equals(api.nvim_get_current_win(), screen.win)
+  h.feed("q")
+  wait_dialog_closed(ws)
 end)
 
 test("PRs ignore stale detail callbacks, close on context switch and reflow on resize", function()

@@ -40,6 +40,31 @@ local function wait_dialog_closed(ws)
   end, "dialog closes")
 end
 
+local function flatten(text)
+  local value = tostring(text or ""):gsub("%s+", " ")
+  return (value:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function assert_no_raw_newlines(lines, label)
+  for _, line in ipairs(lines) do
+    h.assert_equals(line:find("[\r\n]"), nil, label .. ": line must not embed line breaks")
+  end
+end
+
+local function visual_row_highlighted(buf, line_number)
+  local ns = api.nvim_get_namespaces()["herdrctl-dialog"]
+  if not ns then
+    return false
+  end
+  local marks = api.nvim_buf_get_extmarks(buf, ns, 0, -1, { details = true })
+  for _, mark in ipairs(marks) do
+    if mark[2] == line_number - 1 and mark[4] and mark[4].line_hl_group == "Visual" then
+      return true
+    end
+  end
+  return false
+end
+
 test("Dashboard top entry shows manager, counts, roles, models and statuses; attach uses live addresses without duplicates", function()
   local services, state, calls = fixtures.make()
   table.insert(state.sessions, {
@@ -223,6 +248,144 @@ test("Dashboard distinguishes unavailable, unknown and zero workers and disables
     "attach is unavailable without a live address")
   h.assert_true(ws.dialog ~= nil, "disabled attach leaves dashboard open")
   h.assert_contains(dialog_lines(ws), "Attach unavailable: selected agent has no live terminal address")
+end)
+
+test("Dashboard renders multiline errors, hints and recovery commands safely and recovers on retry", function()
+  local services, state = fixtures.make()
+  local ws = h.open_workspace(services, "/tmp/herdr-demo")
+  local workspace = require("herdrctl.ui.workspace")
+  local message = "Dashboard backend offline\r\nWorker counts unavailable "
+    .. string.rep("long detail ", 12)
+  local hint = "Check the dashboard service\r\n" .. string.rep("hint detail ", 8)
+  local run = "herdrctl status\r\n" .. string.rep("hc dashboard status ", 8)
+  state.errors["dashboard.get"] = {
+    kind = "offline",
+    message = message,
+    hint = hint,
+    interactive_command = run,
+  }
+  workspace.open_dashboard()
+  local screen = wait_dashboard(ws, { error = true, message = "multiline dashboard error" })
+  h.assert_equals(api.nvim_get_current_win(), screen.win, "dashboard error keeps focus")
+  local lines = api.nvim_buf_get_lines(screen.buf, 0, -1, false)
+  local text = table.concat(lines, "\n")
+  assert_no_raw_newlines(lines, "dashboard error")
+  local width = require("herdrctl.ui.model").display_width
+  for _, line in ipairs(lines) do
+    h.assert_true(width(line) <= screen.width, "wrapped dashboard error line fits dialog width")
+  end
+  local flat = flatten(text)
+  h.assert_contains(flat, flatten("Error [offline]: " .. message))
+  h.assert_contains(flat, flatten("Hint: " .. hint))
+  h.assert_contains(flat, flatten("Run: " .. run))
+  h.assert_contains(text, "r retry · Esc/q close")
+  h.assert_equals(ws.last_error.kind, "offline")
+  local transient_lines = api.nvim_buf_get_lines(ws.transient_buf, 0, -1, false)
+  h.assert_equals(#transient_lines, 1, "dashboard error transient is single-line")
+  assert_no_raw_newlines(transient_lines, "dashboard transient")
+  h.assert_contains(transient_lines[1], "Error [offline]: Dashboard backend")
+
+  state.errors["dashboard.get"] = nil
+  h.feed("r")
+  screen = wait_dashboard(ws, { ready = true, message = "dashboard retry recovers" })
+  h.assert_equals(api.nvim_get_current_win(), screen.win, "dashboard retry keeps focus")
+  h.assert_equals(screen.dashboard.error, nil)
+  h.assert_equals(ws.last_error, nil)
+  text = dialog_lines(ws)
+  h.assert_contains(text, "Workers: 2 total · 1 needs approval")
+  h.assert_equals(text:find("Error [", 1, true), nil)
+  h.assert_equals(screen.dashboard.selected, 1)
+  local selected_line = nil
+  for line_number, index in pairs(screen.dashboard.agent_lines or {}) do
+    if index == screen.dashboard.selected then
+      selected_line = line_number
+      break
+    end
+  end
+  h.assert_true(selected_line ~= nil, "dashboard selection line exists")
+  h.assert_equals(api.nvim_win_get_cursor(screen.win)[1], selected_line)
+  h.assert_true(visual_row_highlighted(screen.buf, selected_line),
+    "dashboard selected agent highlight preserved")
+end)
+
+test("wide-width transient errors stay single-line and Status details render multiline errors safely", function()
+  local services, state = fixtures.make()
+  vim.o.columns = 240
+  vim.o.lines = 60
+  local ws = h.open_workspace(services, "/tmp/herdr-demo", {
+    notify_errors = false,
+    transient_timeout_ms = 60000,
+  })
+  local workspace = require("herdrctl.ui.workspace")
+  local message = "hc send t-manager [HERDR INBOX ACTION] message=msg-plan plan=plan-1 action=approve"
+    .. "\r\nTech Lead note: Slow approve timed out after 150 ms"
+  local hint = "Check the manager terminal\r\nTech Lead note: do not resend without checking"
+  local run = "hc read t-manager\r\nhc inbox inspect msg-plan"
+  workspace.report_error(ws, {
+    kind = "timeout",
+    message = message,
+    hint = hint,
+    interactive_command = run,
+    uncertain = true,
+  }, "inbox.respond")
+  local transient_lines = api.nvim_buf_get_lines(ws.transient_buf, 0, -1, false)
+  h.assert_equals(#transient_lines, 1, "wide-width transient stays one buffer line")
+  assert_no_raw_newlines(transient_lines, "wide transient")
+  h.assert_contains(transient_lines[1],
+    "Error [timeout]: hc send t-manager [HERDR INBOX ACTION] message=msg-plan plan=plan-1 action=approve Tech Lead note: Slow approve timed out after 150 ms")
+  h.assert_true(ws.transient_win ~= nil and api.nvim_win_is_valid(ws.transient_win),
+    "wide-width transient window remains valid")
+
+  local prev_win = api.nvim_get_current_win()
+  local details = workspace.open_status_details()
+  h.assert_true(details ~= nil, "status details opens after multiline error")
+  h.assert_equals(api.nvim_get_current_win(), details.win, "status details takes focus")
+  local lines = api.nvim_buf_get_lines(details.buf, 0, -1, false)
+  local text = table.concat(lines, "\n")
+  assert_no_raw_newlines(lines, "status details")
+  local flat = flatten(text)
+  h.assert_contains(flat, flatten("Error: [timeout] " .. message))
+  h.assert_contains(flat, "Tech Lead note: Slow approve timed out after 150 ms")
+  h.assert_contains(flat, flatten("Hint: " .. hint))
+  h.assert_contains(flat, flatten("Run: " .. run))
+  h.assert_contains(flat, "Status: [error] timeout:")
+  h.assert_contains(text, "[ Close ]")
+  local found_continuation = false
+  for _, line in ipairs(lines) do
+    if line == "Tech Lead note: Slow approve timed out after 150 ms" then
+      found_continuation = true
+      break
+    end
+  end
+  h.assert_true(found_continuation, "status details splits multiline error into buffer lines")
+
+  local error_index = nil
+  for index, field in ipairs(details.fields) do
+    if field.name == "error" then
+      error_index = index
+      break
+    end
+  end
+  h.assert_true(error_index ~= nil, "status details has error field")
+  details:move(error_index - details.active)
+  h.assert_equals(details.active, error_index, "selection index tracks error field")
+  local error_line = details._field_line_numbers.error
+  h.assert_true(error_line ~= nil, "error field maps to a rendered line")
+  h.assert_equals(api.nvim_win_get_cursor(details.win)[1], error_line,
+    "cursor lands on multiline error field first line")
+  local ns = api.nvim_get_namespaces()["herdrctl-dialog"]
+  local highlighted = false
+  for _, mark in ipairs(api.nvim_buf_get_extmarks(details.buf, ns, 0, -1, { details = true })) do
+    if mark[2] == error_line - 1 and mark[4] and mark[4].hl_group == "HerdrDialogInfo" then
+      highlighted = true
+      break
+    end
+  end
+  h.assert_true(highlighted, "multiline status field label highlight preserved")
+  details:close()
+  h.assert_true(api.nvim_win_is_valid(prev_win))
+  h.assert_equals(api.nvim_get_current_win(), prev_win, "status details close restores focus")
+  vim.cmd("HerdrClose")
 end)
 
 test("Dashboard handles loading, failure, retry and missing service", function()

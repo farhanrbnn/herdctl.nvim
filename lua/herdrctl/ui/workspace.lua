@@ -417,10 +417,20 @@ local function rebuild_agents(ws)
   ws.agents = agents
 end
 
+local function single_line_text(value)
+  local text = tostring(value or "")
+  text = text:gsub("\r\n", " "):gsub("[\r\n]+", " ")
+  return text
+end
+
 local function effective_transient(ws)
   if ws.last_error and ws.status and ws.status.kind == "error" then
     local err = ws.last_error
-    return "error", string.format("Error [%s]: %s", tostring(err.kind or "error"), tostring(err.message or ""))
+    return "error", string.format(
+      "Error [%s]: %s",
+      tostring(err.kind or "error"),
+      single_line_text(err.message or "")
+    )
   end
   local loading = {}
   for _, name in ipairs({ "machines", "projects", "workers", "sessions", "agents" }) do
@@ -433,7 +443,7 @@ local function effective_transient(ws)
   end
   local status = ws.status or {}
   local kind = status.kind or "info"
-  local message = tostring(status.message or "Ready")
+  local message = single_line_text(status.message or "Ready")
   if kind == "error" then
     return "error", "Error: " .. message
   elseif kind == "warn" then
@@ -520,7 +530,7 @@ end
 
 local function show_transient(ws, kind, message)
   close_transient_window(ws, false)
-  ws.transient = { kind = kind or "info", message = tostring(message or "") }
+  ws.transient = { kind = kind or "info", message = single_line_text(message or "") }
   if not ws.area_win or not api.nvim_win_is_valid(ws.area_win) then
     return
   end
@@ -559,6 +569,7 @@ end
 
 local function sync_transient(ws)
   local kind, message = effective_transient(ws)
+  message = single_line_text(message)
   if type(message) ~= "string" or message == "" then
     return
   end

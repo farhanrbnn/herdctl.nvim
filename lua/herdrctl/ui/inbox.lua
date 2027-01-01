@@ -22,20 +22,9 @@ local function contains(list, value)
   return false
 end
 
-local function append_error(lines, err)
+local function append_error(lines, err, width)
   err = backend.normalize_error(err) or { kind = "error", message = "Unknown error" }
-  table.insert(lines, string.format("Error [%s]: %s", tostring(err.kind or "error"), tostring(err.message or "")))
-  if type(err.hint) == "string" and err.hint ~= "" then
-    table.insert(lines, "Hint: " .. err.hint)
-  end
-  local interactive = type(err.interactive) == "table" and err.interactive or {}
-  local run = err.interactive_command
-  if (type(run) ~= "string" or run == "") and type(interactive.command) == "string" then
-    run = interactive.command
-  end
-  if type(run) == "string" and run ~= "" then
-    table.insert(lines, "Run: " .. run)
-  end
+  dialog.append_error_lines(lines, err, width)
 end
 
 local function delivery_outcome(err, result, fallback_decision)
@@ -740,7 +729,7 @@ function M.open(ws, project, opts)
         add(clip("Esc/q close"))
       elseif state.error then
         add("")
-        append_error(lines, state.error)
+        append_error(lines, state.error, width)
         add("")
         add(clip("r retry · Esc/q close"))
       else
@@ -794,7 +783,7 @@ function M.open(ws, project, opts)
         add(clip("Esc/q back"))
       elseif state.detail_error then
         add("")
-        append_error(lines, state.detail_error)
+        append_error(lines, state.detail_error, width)
         add("")
         add(clip("r retry · Esc/q back"))
       elseif state.detail then
@@ -876,7 +865,7 @@ function M.open(ws, project, opts)
       cursor_line = note_line
       if state.compose_error then
         add("")
-        append_error(lines, state.compose_error)
+        append_error(lines, state.compose_error, width)
       end
       add("")
       add(clip("e/Enter edit note · s preview · Esc/q cancel"))
@@ -894,7 +883,7 @@ function M.open(ws, project, opts)
       end
       if state.respond_error then
         add("")
-        append_error(lines, state.respond_error)
+        append_error(lines, state.respond_error, width)
       end
       add("")
       if state.submitting then

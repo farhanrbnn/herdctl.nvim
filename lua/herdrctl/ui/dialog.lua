@@ -1,7 +1,67 @@
 local M = {}
 
 local api = vim.api
+local model = require("herdrctl.ui.model")
 local ns = api.nvim_create_namespace("herdrctl-dialog")
+
+local function split_text_lines(value)
+  local text = tostring(value or ""):gsub("\r\n", "\n"):gsub("\r", "\n")
+  local parts = {}
+  local start = 1
+  while true do
+    local idx = text:find("\n", start, true)
+    if not idx then
+      table.insert(parts, text:sub(start))
+      break
+    end
+    table.insert(parts, text:sub(start, idx - 1))
+    start = idx + 1
+  end
+  if #parts == 0 then
+    parts = { "" }
+  end
+  return parts
+end
+
+function M.split_lines(value)
+  return split_text_lines(value)
+end
+
+local function wrap_text_line(text, width)
+  local value = tostring(text or "")
+  if width == nil or width <= 0 or model.display_width(value) <= width then
+    return { value }
+  end
+  return model.wrap_text(value, width, "")
+end
+
+function M.append_error_lines(lines, err, width)
+  if type(err) ~= "table" then
+    err = { kind = "error", message = tostring(err or "Unknown error") }
+  end
+  local kind = tostring(err.kind or "error")
+  local message_parts = split_text_lines(err.message or "")
+  local function append_parts(prefix, parts)
+    for index, part in ipairs(parts) do
+      local text = index == 1 and (prefix .. part) or part
+      for _, wrapped in ipairs(wrap_text_line(text, width)) do
+        table.insert(lines, wrapped)
+      end
+    end
+  end
+  append_parts("Error [" .. kind .. "]: ", message_parts)
+  if type(err.hint) == "string" and err.hint ~= "" then
+    append_parts("Hint: ", split_text_lines(err.hint))
+  end
+  local interactive = type(err.interactive) == "table" and err.interactive or {}
+  local run = err.interactive_command
+  if (type(run) ~= "string" or run == "") and type(interactive.command) == "string" then
+    run = interactive.command
+  end
+  if type(run) == "string" and run ~= "" then
+    append_parts("Run: ", split_text_lines(run))
+  end
+end
 
 local function setup_highlights()
   api.nvim_set_hl(0, "HerdrDialogTitle", { link = "Title", default = true })
@@ -270,17 +330,28 @@ function Dialog:_render()
   end
 
   local function add_extra(text, group)
-    local line_number = add_line(text, nil)
-    if group then
-      line_groups[line_number] = group
+    local parts = split_text_lines(text)
+    local first_line = nil
+    for _, part in ipairs(parts) do
+      local line_number = add_line(part, nil)
+      if group then
+        line_groups[line_number] = group
+      end
+      if not first_line then
+        first_line = line_number
+      end
     end
-    return line_number
+    return first_line
   end
 
   for _, field in ipairs(self.fields) do
     if self:_field_visible(field) then
       table.insert(visible_fields, field)
-      add_line(self:_field_text(field), field)
+      local field_lines = split_text_lines(self:_field_text(field))
+      add_line(field_lines[1], field)
+      for index = 2, #field_lines do
+        add_line(field_lines[index], nil)
+      end
       if field.type == "picker" then
         field.picker_line_number = field_line_numbers[field.name]
         field.picker_highlight_line = nil
@@ -360,6 +431,13 @@ function Dialog:_render()
       table.insert(status_lines, { text = "Run: " .. interactive_command, group = "HerdrDialogWarn" })
     end
   end
+  local expanded_status_lines = {}
+  for _, entry in ipairs(status_lines) do
+    for _, part in ipairs(split_text_lines(entry.text)) do
+      table.insert(expanded_status_lines, { text = part, group = entry.group })
+    end
+  end
+  status_lines = expanded_status_lines
   for _, entry in ipairs(status_lines) do
     local line_number = add_extra(entry.text, entry.group)
     entry.line = line_number
@@ -396,7 +474,7 @@ function Dialog:_render()
     end
   end
   for _, entry in ipairs(status_lines) do
-    if entry.line then
+    if entry.line and #entry.text > 0 then
       api.nvim_buf_set_extmark(self.buf, ns, entry.line - 1, 0, {
         end_col = #entry.text,
         hl_group = entry.group,
@@ -1412,8 +1490,12 @@ function M.open_screen(opts)
       raw_lines = {}
     end
     local lines = {}
-    for _, line in ipairs(raw_lines) do
-      table.insert(lines, tostring(line or ""))
+    local line_map = {}
+    for raw_index, line in ipairs(raw_lines) do
+      line_map[raw_index] = #lines + 1
+      for _, part in ipairs(split_text_lines(line)) do
+        table.insert(lines, part)
+      end
     end
     if #lines == 0 then
       lines = { "" }
@@ -1425,7 +1507,9 @@ function M.open_screen(opts)
     pcall(api.nvim_buf_set_option, self.buf, "modifiable", false)
     api.nvim_buf_clear_namespace(self.buf, ns, 0, -1)
     for _, hl in ipairs(spec.highlights or {}) do
-      local line_index = (tonumber(hl.line) or 1) - 1
+      local raw_line = tonumber(hl.line) or 1
+      local mapped_line = line_map[raw_line] or math.min(raw_line, #lines)
+      local line_index = mapped_line - 1
       if line_index >= 0 and line_index < #lines then
         local line_text = lines[line_index + 1]
         if hl.line_hl_group then
@@ -1463,6 +1547,9 @@ function M.open_screen(opts)
         zindex = 45,
       })
       local cursor_line = tonumber(spec.cursor_line) or tonumber(self.cursor_line) or 1
+      if line_map[cursor_line] then
+        cursor_line = line_map[cursor_line]
+      end
       cursor_line = math.max(1, math.min(#lines, cursor_line))
       local cursor_col = tonumber(spec.cursor_col) or tonumber(self.cursor_col) or 0
       cursor_col = math.max(0, math.min(#(lines[cursor_line] or ""), cursor_col))
